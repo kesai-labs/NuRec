@@ -13,7 +13,10 @@ import pytest
 
 from PIL import Image
 
+from kesai.ego_masks_test import CLASSES, write_aux
 
+
+CAMERAS = [f"ftcam_{c}" for c in ("f0", "l0", "r0", "l1", "r1", "l2", "r2", "b0")]
 SCRIPT = Path(__file__).parent / "reconstruct_clip.sh"
 STAND_IN = r"""
 set -euo pipefail
@@ -22,7 +25,7 @@ value() { for a in "$@"; do [[ $a == "$KEY="* ]] && echo "${a#*=}" && return; do
 after() { while [ $# -gt 0 ]; do [ "$1" = "$KEY" ] && echo "$2" && return; shift; done; }
 case $1 in
   nurec-export) mkdir -p "$3/seq"; touch "$3/seq/seq.json"; echo "$3/seq/seq.json" ;;
-  ncore-aux-data) touch "$(KEY=--output-dir value "$@")/seq.aux.lidar-sseg.zarr.itar" ;;
+  ncore-aux-data) cp "$AUX"/*.itar "$(KEY=--output-dir value "$@")" ;;
   main)
     d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/artifacts" "$d/val"
     echo full > "$d/artifacts/last.usdz"; echo "test/psnr: 27.5" > "$d/val/metrics.yaml" ;;
@@ -47,8 +50,14 @@ def run(tmp_path: Path):
     (tmp_path / "bin" / "nvidia-smi").chmod(0o755)
     (tmp_path / "stand_in.sh").write_text(STAND_IN)
     Image.fromarray(np.full((4, 4, 3), 128, dtype=np.uint8)).save(tmp_path / "frame.png")
+    aux, frames = tmp_path / "aux", {camera: {"0": np.zeros((4, 4))} for camera in CAMERAS}
+    aux.mkdir()
+    write_aux(aux / "seq.aux.sseg.zarr.itar", "semantic_segmentation", frames, stuff_classes=CLASSES)
+    write_aux(aux / "seq.aux.egomask.zarr.itar", "egomask", frames)
 
-    def _run(at_preview: str = "true", log: str = "20260716_143503_01", **extra: str) -> subprocess.CompletedProcess:
+    def _run(
+        at_preview: str = "true", log: str = "20260716_143503_01", duration_s: str = "30.000", **extra: str
+    ) -> subprocess.CompletedProcess:
         stand_in = f"bash {tmp_path / 'stand_in.sh'}"
         env = {
             "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
@@ -59,13 +68,14 @@ def run(tmp_path: Path):
             "WORK": str(tmp_path / "work"),
             "FRAME": str(tmp_path / "frame.png"),
             "CALLS": str(tmp_path / "calls.txt"),
+            "AUX": str(tmp_path / "aux"),
             "COLOR_CORRECTION": "/color.json",
             "AT_PREVIEW": at_preview,
             "KEEP_WORK": "1",
             "CUDA_VISIBLE_DEVICES": "3",
             **extra,
         }
-        args = ["clip", f"/logs/{log}", "0.000", "30.000", str(tmp_path / "out")]
+        args = ["clip", f"/logs/{log}", "0.000", duration_s, str(tmp_path / "out")]
         return subprocess.run([SCRIPT, *args], env=env, capture_output=True, text=True)
 
     return _run
@@ -88,6 +98,7 @@ def test_finished_folder_appears_and_a_second_run_leaves_it(run, tmp_path: Path)
     assert list(json.loads((out / "timing.json").read_text())) == [
         "export",
         "aux",
+        "ego_masks",
         "train",
         "compact",
         "check",
@@ -138,6 +149,26 @@ def test_training_validates_and_its_metrics_are_kept(run, tmp_path: Path) -> Non
     (train,) = _calls(tmp_path, "main")
     assert " mode=trainval " in f"{train} " and "exclude_every_n_frames" not in train
     assert (tmp_path / "out" / "clip" / "validation.yaml").read_text() == "test/psnr: 27.5\n"
+
+
+def test_training_leaves_out_our_own_car_in_every_camera(run, tmp_path: Path) -> None:
+    assert run().returncode == 0
+    (train,) = _calls(tmp_path, "main")
+    (overrides,) = [a for a in train.split() if a.startswith("++dataset.camera_mask_overrides=")]
+    masks = dict(item.split(":") for item in overrides.split("=", 1)[1].strip("{}").split(","))
+    assert list(masks) == CAMERAS
+    for camera, path in masks.items():
+        assert Path(path).name == f"{camera}.png" and Path(path).exists()
+
+
+@pytest.mark.parametrize("duration_s, step", [("30.000", 2), ("90.000", 2), ("90.100", 3), ("180.000", 4)])
+def test_a_long_clip_starts_from_no_more_sweeps_than_90_seconds_have(
+    run, tmp_path: Path, duration_s: str, step: int
+) -> None:
+    assert run(duration_s=duration_s).returncode == 0
+    (train,) = _calls(tmp_path, "main")
+    for layer in ("background", "road"):
+        assert f" model.layers.{layer}.initialization.step_frame={step} " in f"{train} "
 
 
 def test_holdout_leaves_the_validated_frames_out_of_the_training(run, tmp_path: Path) -> None:

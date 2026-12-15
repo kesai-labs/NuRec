@@ -11,7 +11,7 @@
 #   RUN_NUREC    command prefix for NuRec's //:run       (cluster: apptainer run --nv ... nurec-run.sif)
 #   RUN_TOOLS    command prefix for //apps:nurec_tools   (cluster: apptainer run --nv ... nurec-tools.sif)
 #   RUN_LABELER  command prefix for the autolabeler's `labeler`
-#   RUN_PY       Python of the autolabeler's environment (numpy, Pillow), for compare_renders.py
+#   RUN_PY       Python of the autolabeler's environment (numpy, Pillow, ncore), for ego_masks.py and compare_renders.py
 #   WORK         work folder on local disk; deleted at the end unless KEEP_WORK=1
 #   CONFIG       NuRec preset (default apps/kesai/car2sim_8cam_5lidar)
 #   THREADS      CPU threads of the aux data (default: all of this machine)
@@ -40,7 +40,13 @@ read -r -a NUREC <<<"$RUN_NUREC"
 read -r -a TOOLS <<<"$RUN_TOOLS"
 read -r -a LABELER <<<"$RUN_LABELER"
 read -r -a PY <<<"$RUN_PY"
-read -r -a OVERRIDES <<<"${TRAIN_OVERRIDES:-}"
+# the Gaussians start from every 2nd LiDAR sweep, over 90 s from fewer: NuRec puts all of these points on the GPU,
+# measured 0.6 GB per second of clip at every 2nd sweep, so 56 to 70 GB for 90 s
+STEP_FRAME=$(awk -v d="$DURATION_S" 'BEGIN { s = int(d / 45); if (s * 45 < d) s++; print (s > 2 ? s : 2) }')
+OVERRIDES=("model.layers.background.initialization.step_frame=$STEP_FRAME"
+  "model.layers.road.initialization.step_frame=$STEP_FRAME")
+read -r -a EXTRA_OVERRIDES <<<"${TRAIN_OVERRIDES:-}"
+OVERRIDES+=("${EXTRA_OVERRIDES[@]}")
 if [ -n "${HOLDOUT:-}" ]; then
   OVERRIDES+=("+dataset.samplers.batch_sampler.camera_frame_sampler.exclude_every_n_frames=$HOLDOUT"
     "dataset.val_camera_frame_step=$HOLDOUT")
@@ -116,8 +122,13 @@ aux() {
 stage aux aux
 echo "aux archives: $(cd "$SEQ_DIR" && ls ./*.aux.*.zarr.itar | tr '\n' ' ')"
 
+# our own car in each camera, left out of the training (NuRec's own estimate finds only the front camera's hood)
+stage ego_masks "${PY[@]}" "$HERE/ego_masks.py" "$SEQ_DIR" "$W/ego_masks" "${CAMERAS[@]}"
+MASKS=$(for c in "${CAMERAS[@]}"; do printf '%s:%s,' "$c" "$W/ego_masks/$c.png"; done)
+
 # 3) training, then validation against the recorded images (trainval: "train" alone never validates)
-TRAIN_ARGS=(dataset.path="$SEQ_JSON" out_dir="$W/train" mode=trainval logger.run_id="$CLIP_ID" "${OVERRIDES[@]}")
+TRAIN_ARGS=(dataset.path="$SEQ_JSON" out_dir="$W/train" mode=trainval logger.run_id="$CLIP_ID"
+  "++dataset.camera_mask_overrides={${MASKS%,}}" "${OVERRIDES[@]}")
 stage train "${NUREC[@]}" main --config-name="$CONFIG" "${TRAIN_ARGS[@]}"
 FULL=$(find "$W/train" -name last.usdz | head -1)
 cp "$(find "$W/train" -path '*/val/metrics.yaml' | head -1)" "$W/result/validation.yaml"

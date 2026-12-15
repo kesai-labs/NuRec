@@ -107,23 +107,30 @@ Then one task alone, as the first real test of the images and of the memory of 6
 ```bash
 export CLIPS=<ceph>/kesai-nurec/pilot.tsv OUT_ROOT=<ceph>/kesai-nurec/pilot_30k SIF_DIR=<ceph>/kesai-nurec/sif \
   AUTOLABELER=<ceph>/kesai-nurec/autolabeler PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1 HOLDOUT=10
+export TRAIN_OVERRIDES="dataset.n_val_image_resolution.subsample=1"   # validate on full-resolution images
 DRY_RUN=1 SLURM_ARRAY_TASK_ID=0 SLURM_JOB_ID=0 SLURM_CPUS_PER_TASK=60 bash kesai/reconstruct_array.sbatch  # check
 sbatch --array=0 kesai/reconstruct_array.sbatch
 sacct --name=kesai-nurec -S today --format=JobID%20,State,Elapsed,MaxRSS   # once it has ended
 ```
 
-If it finished, the rest, and the same clips with November's budget (60k steps, 3M Gaussians):
+If it finished, the rest, the same clips with November's budget (60k steps, 3M Gaussians), and that budget with
+November's full-resolution training: random 960x540 crops of the 1920x1080 images, where the preset trains on whole
+images at half resolution. November's best scenes used both, but neither was measured on its own.
 
 ```bash
 LAST=$(($(wc -l < $CLIPS) - 1))
 sbatch --array=1-$LAST kesai/reconstruct_array.sbatch
 export CONFIG=apps/kesai/car2sim_8cam_5lidar_60k OUT_ROOT=<ceph>/kesai-nurec/pilot_60k
 sbatch --array=0-$LAST kesai/reconstruct_array.sbatch
-unset CONFIG HOLDOUT KEEP_FULL   # before the full run
+C=dataset.samplers.batch_sampler.camera_pixel_sampler
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_60k_fullres TRAIN_OVERRIDES="$TRAIN_OVERRIDES $C.crop_type=random_crop \
+$C.crop_ratio=0.5 $C.resolution.subsample=1 model.renderer.max_camera_tensor_cache_entries=262144"
+sbatch --array=0-$LAST kesai/reconstruct_array.sbatch
+unset CONFIG HOLDOUT KEEP_FULL TRAIN_OVERRIDES   # before the full run
 ```
 
-`HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the two budgets, and the
-clip lengths, on frames neither has seen.
+`HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the three, and the clip
+lengths, on frames none has seen.
 
 Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): copy the JSON to
 CephFS and add `COLOR_CORRECTION=<ceph>/kesai-nurec/safead_bgr.json`.
@@ -136,6 +143,9 @@ ls <ceph>/kesai-nurec/scenes | wc -l              # finished clips
 sacct -n -X --name=kesai-nurec -S today --format=JobID%20,State,ExitCode,Elapsed | grep -v COMPLETED
 tail -50 logs/kesai-nurec_<job>_<task>.out         # the log of one task
 ```
+
+The scenes render cameras, not LiDAR: NuRec needs a sweep that keeps the rays without a return to render a LiDAR of its
+own, and our logs have none.
 
 A failed task leaves nothing in `OUT_ROOT`. Once no task of the array runs any more, submit the same array again: it redoes
 exactly the missing clips, since finished ones exit at once. Earlier, it would start the running clips a second time.

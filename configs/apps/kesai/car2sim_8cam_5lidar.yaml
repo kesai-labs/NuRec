@@ -12,6 +12,10 @@
 #   cell), hence 3 time modes; 1 for the spinning top LiDAR.
 # - static-track visibility check on the front camera: train_v4.sh.
 # - every second LiDAR point per training step (lidar_point_sampler.subsample): November's make_preset.sh.
+# - the Gaussians start from every second LiDAR sweep (step_frame), as in November: NuRec puts all their points on the
+#   GPU (354 million for 5 LiDARs over 30 s, out of memory at 32 GB) and keeps 850,000 (background) and 400,000 (road).
+# - no LiDAR firing patterns in the artifact: NuRec recovers them from a sweep that keeps the rays without a return,
+#   KE:SAI logs have none, and it raises before the checkpoint is written. So these scenes render no LiDAR in serving.
 # - cuboids: the autolabeler's tracks, which the exporter writes as component "autolabel"
 #   (label source AUTOLABEL, as the recipe's track_label_sources expects).
 # - validation on a sample: every 30th frame (3 s apart at 10 Hz) instead of every 3rd, without saved inputs and
@@ -57,6 +61,20 @@ dataset:
         subsample: 2
   val_camera_frame_step: 30
   val_lidar_frame_step: 30
+
+model:
+  layers:
+    background:
+      initialization:
+        step_frame: 2
+    road:
+      initialization:
+        step_frame: 2
+
+checkpoint:
+  artifact:
+    firing_patterns:
+      enabled: false
 
 system:
   test:
