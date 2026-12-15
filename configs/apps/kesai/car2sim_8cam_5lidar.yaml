@@ -11,6 +11,7 @@
 #   1 degree. A MEMS unit revisits a direction several times per sweep (median 5 ms, p90 37 ms spread per
 #   cell), hence 3 time modes; 1 for the spinning top LiDAR.
 # - static-track visibility check on the front camera: train_v4.sh.
+# - every second LiDAR point per training step (lidar_point_sampler.subsample): November's make_preset.sh.
 # - cuboids: the autolabeler's tracks, which the exporter writes as component "autolabel"
 #   (label source AUTOLABEL, as the recipe's track_label_sources expects).
 # - validation on a sample: every 30th frame (3 s apart at 10 Hz) instead of every 3rd, without saved inputs and
@@ -50,6 +51,10 @@ dataset:
     lidar_side_right: 3
   generate_static_rigid_cuboid_tracks:
     visibility_check_camera_ids: [ftcam_f0]
+  samplers:
+    batch_sampler:
+      lidar_point_sampler:
+        subsample: 2
   val_camera_frame_step: 30
   val_lidar_frame_step: 30
 
