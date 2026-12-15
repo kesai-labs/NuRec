@@ -9,6 +9,7 @@ import multiprocessing
 import multiprocessing.synchronize
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -561,6 +562,24 @@ def _merge_zarr_itar_files(itar_files: Sequence[Path], output_fp: Path) -> Path:
         ncore_stores.consolidate_compressed_metadata(s_itar_out)
 
     return output_fp
+
+
+def merge_lidar_segmentation_chunks(output_path: Path) -> list[Path]:
+    """Merge the chunks of the parallel LiDAR segmentation of every LiDAR.
+
+    Each LiDAR's workers write ``output_path/lidar_seg/<lidar_id>/chunk_<i>/``; a chunk folder without
+    archives adds nothing.
+
+    Args:
+        output_path: Auxiliary-data output directory.
+
+    Returns:
+        The merged semantic-segmentation and camera-visibility archives in ``output_path``.
+    """
+    return [
+        merge_zarr_itar(root_dir=output_path / "lidar_seg", pattern=pattern, output_dir=output_path)
+        for pattern in ("*.aux.lidar-sseg.zarr.itar", "*.aux.lidar-camvis.zarr.itar")
+    ]
 
 
 def _merge_mask2former_outputs(
@@ -1880,7 +1899,11 @@ def run_lidar_segmentation_parallel(
     frame_timestamps_us: list[int],
     num_threads: int,
 ):
-    """Split the jobs based on the number of available GPU"""
+    """Segment one LiDAR's frames in worker processes spread over the GPUs.
+
+    Each worker writes its chunk to ``output_path/lidar_seg/<lidar_id>/chunk_<i>``; there are no more chunks
+    than frames. ``merge_lidar_segmentation_chunks`` merges the chunks of all LiDARs once every LiDAR is done.
+    """
 
     num_gpus = torch.cuda.device_count()
     if num_gpus == 0:
@@ -1895,7 +1918,7 @@ def run_lidar_segmentation_parallel(
         """Split list into n roughly equal parts."""
         return [list(chunk) for chunk in np.array_split(lst, n)]
 
-    frame_timestamp_chunks = split_chunks(frame_timestamps_us, num_threads)
+    frame_timestamp_chunks = split_chunks(frame_timestamps_us, min(num_threads, len(frame_timestamps_us)))
     progress = _FrameProgress(ctx, len(frame_timestamp_chunks), len(frame_timestamps_us), "LiDAR frames")
 
     try:
@@ -1903,7 +1926,7 @@ def run_lidar_segmentation_parallel(
             device_id = idx % num_gpus
 
             logging.info(f"Assign chunk {idx} -> GPU {device_id}")
-            lidar_output_path = output_path / "lidar_seg" / f"chunk_{idx}"
+            lidar_output_path = output_path / "lidar_seg" / lidar_id / f"chunk_{idx}"
             output_path_list.append(lidar_output_path)
             p = ctx.Process(
                 target=lidar_segmentation_worker,
@@ -1935,14 +1958,6 @@ def run_lidar_segmentation_parallel(
                 raise RuntimeError(f"Worker process failed with exit code {p.exitcode}")
     finally:
         progress.close()
-
-    final_output_fp = merge_zarr_itar(
-        root_dir=Path(output_path / "lidar_seg"),
-        pattern="*.aux.lidar-sseg.zarr.itar",
-        output_dir=output_path,
-    )
-
-    return final_output_fp
 
 
 class AsyncShardWriter:
@@ -3267,6 +3282,16 @@ def ncore_aux_data(
                         )
                     del lidar_seg_estimator
                     torch.cuda.empty_cache()
+
+        if (
+            params.lidar_seg_camvis
+            and params.parallel_mode
+            and cam_seg_output_fp is not None
+            and sensor_ranges.lidar_frame_ranges
+        ):
+            merge_lidar_segmentation_chunks(output_path)
+            if not params.visualize:  # the visualizations of parallel mode are inside the chunk folders
+                shutil.rmtree(output_path / "lidar_seg")
 
         # properly close permanent annotation shard
         writer.finalize()

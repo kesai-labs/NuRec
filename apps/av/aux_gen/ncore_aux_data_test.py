@@ -3,6 +3,7 @@
 
 """Tests for ncore_aux_data module."""
 
+import inspect
 import itertools
 import multiprocessing
 import pickle
@@ -59,6 +60,7 @@ from apps.av.aux_gen.ncore_aux_data import (
     _PROCESS_CLEANUP_GRACE_SECONDS,
     AsyncShardWriter,
     AuxDataWriter,
+    AuxShardDataLoader,
     DepthGenerationRequest,
     LoaderWorkerPayload,
     OpenedSequence,
@@ -77,7 +79,10 @@ from apps.av.aux_gen.ncore_aux_data import (
     _wait_for_segmentation_services,
     build_ncore_aux_data_cli,
     cli,
+    lidar_segmentation_worker,
+    merge_lidar_segmentation_chunks,
     run_egomask_estimation,
+    run_lidar_segmentation_parallel,
 )
 from apps.av.aux_gen.segmentation_device_pipeline import (
     CAMERA_MASK_INPUT,
@@ -1835,6 +1840,90 @@ def test_auxiliary_only_does_not_merge_semantic_archives(tmp_path: Path) -> None
     with patch("apps.av.aux_gen.ncore_aux_data._merge_zarr_itar_files") as merge:
         assert _merge_mask2former_outputs(tmp_path, ["camera"], "clip", False, include_mask2former=False) is None
     merge.assert_not_called()
+
+
+def _write_lidar_chunk(chunk_dir: Path, lidar_id: str, timestamps: list[int]) -> None:
+    """One chunk as ``lidar_segmentation_worker`` leaves it: a semantic-segmentation and a camera-visibility archive."""
+    writer = AuxDataWriter(chunk_dir, "sequence", "sequence", 0, 1)
+    writer.store_lidar_semantic_meta(
+        lidar_id, ignore_label=255, method="test", stuff_classes=["road"], stuff_colors=[[0, 0, 0]]
+    )
+    writer.store_lidar_camera_visibility_meta(lidar_id, camera_visibility_order={"camera": 0})
+    for timestamp in timestamps:
+        labels = np.full((1, 4), timestamp // 1000, dtype=np.uint8)
+        writer.store_lidar_semantic_segmentation(lidar_id, timestamp, PILImage.fromarray(labels), "png")
+        writer.store_lidar_camera_visibility(lidar_id, timestamp, np.ones((4, 1), dtype=bool))
+    writer.finalize()
+
+
+def test_lidar_chunks_of_every_lidar_are_merged(tmp_path: Path) -> None:
+    """Parallel mode segments one LiDAR after the other: the merged archives hold the sweeps of every LiDAR."""
+    chunks = {"lidar_top": [[1000, 2000], [3000]], "lidar_front": [[4000], [5000, 6000]]}
+    for lidar_id, lidar_chunks in chunks.items():
+        for idx, timestamps in enumerate(lidar_chunks):
+            _write_lidar_chunk(tmp_path / "lidar_seg" / lidar_id / f"chunk_{idx}", lidar_id, timestamps)
+
+    merged = merge_lidar_segmentation_chunks(tmp_path)
+
+    assert sorted(path.relative_to(tmp_path).as_posix() for path in merged) == [
+        "sequence.aux.lidar-camvis.zarr.itar",
+        "sequence.aux.lidar-sseg.zarr.itar",
+    ]
+    reader = AuxShardDataLoader(sequence_id="sequence", dataset_paths=merged)
+    for lidar_id, lidar_chunks in chunks.items():
+        for timestamp in itertools.chain.from_iterable(lidar_chunks):
+            labels = reader.get_lidar_semantic_segmentation(lidar_id, timestamp)
+            np.testing.assert_array_equal(labels, [timestamp // 1000] * 4)
+            assert reader.get_lidar_camera_visibility(lidar_id, timestamp, ["camera"])["camera"].all()
+
+
+def test_empty_chunks_are_skipped(tmp_path: Path) -> None:
+    """A chunk folder without archives (a worker that got no sweeps) does not fail the merge."""
+    _write_lidar_chunk(tmp_path / "lidar_seg" / "lidar_top" / "chunk_0", "lidar_top", [1000])
+    (tmp_path / "lidar_seg" / "lidar_top" / "chunk_1").mkdir()
+
+    merged = merge_lidar_segmentation_chunks(tmp_path)
+
+    reader = AuxShardDataLoader(sequence_id="sequence", dataset_paths=merged)
+    np.testing.assert_array_equal(reader.get_lidar_semantic_segmentation("lidar_top", 1000), [1] * 4)
+
+
+def test_parallel_lidar_segmentation_gives_each_lidar_its_own_chunks(tmp_path: Path) -> None:
+    """Chunks of one LiDAR no longer overwrite another's, and no worker starts without sweeps."""
+    context = MagicMock()
+    context.Process.return_value = MagicMock(exitcode=0, **{"is_alive.return_value": False})
+    params = MagicMock(zarr_store_type="itar", lidar_seg_ensemble_cuda=False, visualize=False)
+    with (
+        patch("apps.av.aux_gen.ncore_aux_data.torch.cuda.device_count", return_value=1),
+        patch("apps.av.aux_gen.ncore_aux_data.multiprocessing.get_context", return_value=context),
+    ):
+        for lidar_id in ("lidar_top", "lidar_front"):
+            run_lidar_segmentation_parallel(
+                opened_sequence=MagicMock(),
+                params=params,
+                output_path=tmp_path,
+                cam_seg_fp=tmp_path / "camera.aux.sseg.zarr.itar",
+                lidar_id=lidar_id,
+                camera_ids=["camera"],
+                frame_timestamps_us=[1000, 2000, 3000],
+                num_threads=8,
+            )
+
+    workers = [
+        inspect.signature(lidar_segmentation_worker).bind(*started.kwargs["args"]).arguments
+        for started in context.Process.call_args_list
+    ]
+    assert [
+        (worker["output_path"].relative_to(tmp_path).as_posix(), [int(t) for t in worker["frame_timestamps_us"]])
+        for worker in workers
+    ] == [
+        ("lidar_seg/lidar_top/chunk_0", [1000]),
+        ("lidar_seg/lidar_top/chunk_1", [2000]),
+        ("lidar_seg/lidar_top/chunk_2", [3000]),
+        ("lidar_seg/lidar_front/chunk_0", [1000]),
+        ("lidar_seg/lidar_front/chunk_1", [2000]),
+        ("lidar_seg/lidar_front/chunk_2", [3000]),
+    ]
 
 
 def test_shared_segmentation_requires_statistics_alongside_an_auxiliary_mask() -> None:
