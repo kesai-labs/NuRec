@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# KE:SAI reconstructions on kesai-00 as a SLURM array: task i reconstructs line i + 1 of the clip list
+# (make_clip_list.py, longest clips first) with reconstruct_clip.sh, on the node's local disk. See kesai/README.md.
+#   sbatch --array=0-19 kesai/reconstruct_array.sbatch            # the pilot: the first 20 lines
+# Settings come from the environment, which sbatch passes on:
+#   CLIPS        the clip list (TSV)
+#   OUT_ROOT     results on CephFS, one folder per clip
+#   SIF_DIR      nurec-run.sif, nurec-tools.sif, their *.sha256, nurec-commit.txt and torch/ (README, "Images")
+#   AUTOLABELER  autolabeler checkout with its environment synced (README, "Code")
+#   PY123D       py123d checkout of kesai/latest, put before the autolabeler's pinned py123d
+#   DRY_RUN=1    print the command of the task instead of running it
+#   and everything reconstruct_clip.sh reads (CONFIG, LEVEL, KEEP_FULL, COLOR_CORRECTION, TRAIN_OVERRIDES).
+#SBATCH --job-name=kesai-nurec
+#SBATCH --partition=low
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=60
+#SBATCH --mem=110G
+#SBATCH --time=08:00:00
+#SBATCH --requeue
+#SBATCH --output=logs/%x_%A_%a.out
+set -euo pipefail
+: "${CLIPS:?}" "${OUT_ROOT:?}" "${SIF_DIR:?}" "${AUTOLABELER:?}" "${PY123D:?}"
+HERE=${SLURM_SUBMIT_DIR:-$(pwd)}/kesai
+LINE=$(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$CLIPS")
+if [ -z "$LINE" ]; then
+  echo "no line $((SLURM_ARRAY_TASK_ID + 1)) in $CLIPS"
+  exit 0
+fi
+read -r CLIP_ID LABEL_LOG START_S DURATION_S <<<"$LINE"
+if [ -d "$OUT_ROOT/$CLIP_ID" ]; then
+  echo "$CLIP_ID: finished already"
+  exit 0
+fi
+# NuRec builds torchmetrics' LPIPS at every training start, which downloads AlexNet unless it finds it here
+export TORCH_HOME=$SIF_DIR/torch
+if [ ! -f "$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth" ]; then
+  echo "no AlexNet weights in $TORCH_HOME (kesai/README.md, Images)"
+  exit 1
+fi
+if [ "${DRY_RUN:-0}" != 1 ]; then
+  sleep $((SLURM_ARRAY_TASK_ID % 25 * 10))  # staggered starts: 25 jobs starting at once hung a node before
+fi
+
+export WORK=${WORK:-/tmp/kesai-nurec-$SLURM_JOB_ID}
+export THREADS=${THREADS:-$SLURM_CPUS_PER_TASK}
+export RUN_NUREC="apptainer run --nv --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
+export RUN_TOOLS="apptainer run --nv --bind $WORK $SIF_DIR/nurec-tools.sif"
+export RUN_LABELER="env PYTHONPATH=$PY123D/src $AUTOLABELER/.venv/bin/labeler"
+export RUN_PY="$AUTOLABELER/.venv/bin/python"
+export NUREC_COMMIT=$(cat "$SIF_DIR/nurec-commit.txt")
+export NUREC_RUN_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-run.sif.sha256")
+export NUREC_TOOLS_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-tools.sif.sha256")
+export AUTOLABELER_COMMIT=$(git -C "$AUTOLABELER" rev-parse HEAD)
+export PY123D_COMMIT=$(git -C "$PY123D" rev-parse HEAD)
+CMD=("$HERE/reconstruct_clip.sh" "$CLIP_ID" "$LABEL_LOG" "$START_S" "$DURATION_S" "$OUT_ROOT")
+if [ "${DRY_RUN:-0}" = 1 ]; then
+  env | grep -E '^(WORK|THREADS|TORCH_HOME|RUN_[A-Z]+|[A-Z0-9_]+_(COMMIT|IMAGE))=' | sort
+  echo "${CMD[*]}"
+  exit 0
+fi
+trap 'rm -rf "$WORK"' EXIT  # the node's disk is free again also after a failure; the log is in the SLURM output
+"${CMD[@]}"
