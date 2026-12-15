@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# One autolabelled KE:SAI clip, end to end: NCore export of its labels (autolabeler), NuRec aux data, training,
+# compact scene, a quick check, a preview. Everything happens in $WORK (the job's local disk). The result appears in
+# OUT_ROOT/CLIP_ID through one mv of a finished folder, so a failed or preempted job leaves nothing there, and a
+# finished clip is skipped at once.
+#
+# Usage: reconstruct_clip.sh CLIP_ID LABEL_LOG START_S DURATION_S OUT_ROOT
+#   (one line of make_clip_list.py's list, then the output root)
+# Environment:
+#   RUN_NUREC    command prefix for NuRec's //:run       (cluster: apptainer run --nv ... nurec-run.sif)
+#   RUN_TOOLS    command prefix for //apps:nurec_tools   (cluster: apptainer run --nv ... nurec-tools.sif)
+#   RUN_LABELER  command prefix for the autolabeler's `labeler`
+#   RUN_PY       Python of the autolabeler's environment (numpy, Pillow), for compare_renders.py
+#   WORK         work folder on local disk; deleted at the end unless KEEP_WORK=1
+#   CONFIG       NuRec preset (default apps/kesai/car2sim_8cam_5lidar)
+#   THREADS      CPU threads of the aux data (default: all of this machine)
+#   LEVEL        compression level of the compact scene (default 9)
+#   KEEP_FULL    1: keep the full scene too, as full.usdz (pilot)
+#   COLOR_CORRECTION  colour correction JSON for the export; used only for recordings before 14 Dec 2026 16:57
+#   TRAIN_OVERRIDES   extra Hydra overrides of the training, space-separated
+#   MEM_PROBE    command that prints the RAM in use in MiB (default: RSS of this script's process tree)
+#   NUREC_COMMIT, AUTOLABELER_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
+set -euo pipefail
+CLIP_ID=$1 LABEL_LOG=$2 START_S=$3 DURATION_S=$4 OUT_ROOT=$5
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+CONFIG=${CONFIG:-apps/kesai/car2sim_8cam_5lidar}
+THREADS=${THREADS:-$(nproc)}
+LEVEL=${LEVEL:-9}
+CAMERAS=(ftcam_f0 ftcam_l0 ftcam_r0 ftcam_l1 ftcam_r1 ftcam_l2 ftcam_r2 ftcam_b0)
+LIDARS=(lidar_top lidar_front lidar_back lidar_side_left lidar_side_right)
+
+if [ -d "$OUT_ROOT/$CLIP_ID" ]; then
+  echo "$CLIP_ID: finished already ($OUT_ROOT/$CLIP_ID)"
+  exit 0
+fi
+read -r -a NUREC <<<"$RUN_NUREC"
+read -r -a TOOLS <<<"$RUN_TOOLS"
+read -r -a LABELER <<<"$RUN_LABELER"
+read -r -a PY <<<"$RUN_PY"
+read -r -a OVERRIDES <<<"${TRAIN_OVERRIDES:-}"
+W=$WORK/$CLIP_ID
+rm -rf "$W" "$OUT_ROOT/.$CLIP_ID.partial."*  # a copy a preempted task left behind
+mkdir -p "$W/result"
+exec > >(tee -a "$W/result/log.txt") 2>&1
+echo "== $(date -Is) $CLIP_ID: $LABEL_LOG from $START_S s for $DURATION_S s, $CONFIG, $THREADS threads, on $(hostname)"
+
+mem_mib() {  # RAM in use: MEM_PROBE, or the RSS of this script's process tree
+  if [ -n "${MEM_PROBE:-}" ]; then
+    bash -c "$MEM_PROBE"
+  else
+    ps -eo pid=,ppid=,rss= | awk -v root=$$ '{p[$1]=$2; r[$1]=$3} END {
+      for (i in p) { j=i; while (j in p && j!=root && j>1) j=p[j]; if (j==root) s+=r[i] } print int(s/1024) }'
+  fi
+}
+vram_mib() {  # GPU memory in use on the job's own card: nvidia-smi may list the whole node's
+  nvidia-smi ${CUDA_VISIBLE_DEVICES:+-i "$CUDA_VISIBLE_DEVICES"} --query-gpu=memory.used \
+    --format=csv,noheader,nounits | sort -n | tail -1
+}
+( while true; do
+    echo "$(date +%s) $(vram_mib) $(mem_mib)"
+    sleep 5
+  done ) > "$W/samples.txt" 2>/dev/null &
+SAMPLER=$!
+trap 'kill $SAMPLER 2>/dev/null || true' EXIT
+
+stage() {  # stage NAME CMD...: run, record start and end
+  local t0
+  t0=$(date +%s)
+  echo "== $(date -Is) $1"
+  "${@:2}"
+  echo "$1 $t0 $(date +%s)" >>"$W/stages.txt"
+}
+
+# 1) NCore sequence of the clip: confident tracks only, no two-wheelers without a rider
+COLOR=()
+if [ -n "${COLOR_CORRECTION:-}" ]; then
+  if [[ "$(basename "$LABEL_LOG")" < "20261214_165700" ]]; then
+    COLOR=(--color-correction "$COLOR_CORRECTION")
+  else
+    echo "no colour correction: recorded from 14 Dec 2026 16:57 on (the camera image may encode differently)"
+  fi
+fi
+export_clip() {
+  "${LABELER[@]}" nurec-export "$LABEL_LOG" "$W/ncore" --start-s "$START_S" --duration-s "$DURATION_S" \
+    --work-dir "$W/cut" "${COLOR[@]}" | tee "$W/export.txt"
+}
+stage export export_clip
+SEQ_JSON=$(tail -1 "$W/export.txt")
+SEQ_DIR=$(dirname "$SEQ_JSON")
+rm -rf "$W/cut"
+
+# 2) aux data: camera segmentation, ego masks, LiDAR segmentation of all 5 LiDARs, spread over $THREADS threads
+aux() {
+  "${TOOLS[@]}" ncore-aux-data --dataset-path="$SEQ_JSON" --output-dir="$SEQ_DIR" \
+    "${CAMERAS[@]/#/--camera-id=}" "${LIDARS[@]/#/--lidar-id=}" --parallel-mode --num-threads "$THREADS" --store-meta
+}
+stage aux aux
+echo "aux archives: $(cd "$SEQ_DIR" && ls ./*.aux.*.zarr.itar | tr '\n' ' ')"
+
+# 3) training
+train() {
+  "${NUREC[@]}" main --config-name="$CONFIG" dataset.path="$SEQ_JSON" out_dir="$W/train" mode=train \
+    logger.run_id="$CLIP_ID" "${OVERRIDES[@]}"
+}
+stage train train
+FULL=$(find "$W/train" -name last.usdz | head -1)
+"${NUREC[@]}" export-parsed-config --config-name="$CONFIG" --output "$W/result/parsed.yaml" -- \
+  dataset.path="$SEQ_JSON" out_dir="$W/train" mode=train logger.run_id="$CLIP_ID" "${OVERRIDES[@]}"
+
+# 4) compact scene
+stage compact "${NUREC[@]}" compress-usdz --input "$FULL" --output "$W/result/scene.usdz" --level "$LEVEL"
+
+# 5) quick check: 5 frames of the front camera from the compact and from the full scene; their PSNR is the loss
+#    of the compression (training's own validation metrics stay in the log)
+STEP=$(awk -v d="$DURATION_S" 'BEGIN { print int(d * 2) }')  # 10 Hz cameras: 5 frames over the clip
+check() {
+  for s in full:"$FULL" compact:"$W/result/scene.usdz"; do
+    "${NUREC[@]}" render --artifact-path "${s#*:}" --output-dir "$W/check/${s%%:*}" --camera-id ftcam_f0 \
+      --frame-step "$STEP" --replicate-training-views --image-format png
+  done
+  "${PY[@]}" "$HERE/compare_renders.py" "$W/check/compact" "$W/check/full" "$W/result/metrics.json"
+}
+stage check check
+
+# 6) preview: the front camera over the whole clip, half resolution, from the compact scene
+preview() {
+  "${NUREC[@]}" render --artifact-path "$W/result/scene.usdz" --output-dir "$W/preview" --camera-id ftcam_f0 \
+    --image-scale 0.5 --image-format jpeg --export-video --video-fps 10
+  cp "$(find "$W/preview" -name '*.mp4' | head -1)" "$W/result/preview.mp4"
+}
+stage preview preview
+
+if [ "${KEEP_FULL:-0}" = 1 ]; then
+  cp "$FULL" "$W/result/full.usdz"
+fi
+kill $SAMPLER 2>/dev/null || true
+awk 'NR == FNR { t[NR] = $1; v[NR] = $2; m[NR] = $3; n = NR; next }
+     { pv = 0; pm = 0; for (i = 1; i <= n; i++) if (t[i] >= $2 && t[i] <= $3) { if (v[i] > pv) pv = v[i]; if (m[i] > pm) pm = m[i] }
+       printf "%s\"%s\": {\"seconds\": %d, \"peak_vram_mib\": %d, \"peak_ram_mib\": %d}", (FNR > 1 ? ",\n  " : "{\n  "), $1, $3 - $2, pv, pm }
+     END { print "\n}" }' "$W/samples.txt" "$W/stages.txt" >"$W/result/timing.json"
+cat >"$W/result/commits.json" <<EOF
+{
+  "nurec": "${NUREC_COMMIT:-}",
+  "autolabeler": "${AUTOLABELER_COMMIT:-}",
+  "py123d": "${PY123D_COMMIT:-}",
+  "nurec_run_image": "${NUREC_RUN_IMAGE:-}",
+  "nurec_tools_image": "${NUREC_TOOLS_IMAGE:-}",
+  "config": "$CONFIG",
+  "label_log": "$LABEL_LOG",
+  "start_s": $START_S,
+  "duration_s": $DURATION_S
+}
+EOF
+echo "== $(date -Is) done: $(du -sh "$W/result/scene.usdz" | cut -f1) scene; work folder $(du -sh "$W" | cut -f1)"
+cat "$W/result/timing.json"
+
+# results appear in one step: copy next to the target on the same file system, then rename; a task that loses the
+# race against another task on the same clip drops its copy
+mkdir -p "$OUT_ROOT"
+PARTIAL=$OUT_ROOT/.$CLIP_ID.partial.$(hostname).$$
+cp -r "$W/result" "$PARTIAL"
+if ! mv -T "$PARTIAL" "$OUT_ROOT/$CLIP_ID"; then
+  rm -rf "$PARTIAL"
+  [ -d "$OUT_ROOT/$CLIP_ID" ] || exit 1
+  echo "$CLIP_ID: finished by another task meanwhile, this copy is dropped"
+fi
+if [ "${KEEP_WORK:-0}" != 1 ]; then
+  rm -rf "$W"
+fi
