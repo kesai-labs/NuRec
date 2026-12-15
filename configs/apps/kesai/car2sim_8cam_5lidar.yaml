@@ -1,0 +1,59 @@
+# @package _global_
+# KE:SAI car: 8 wide f-theta cameras, the RoboSense top LiDAR and 4 MEMS LiDARs, on NuRec 26.11's H10
+# model-free LiDAR recipe with trajectory initialisation (30,000 steps, MCMC with at most 2,000,000
+# Gaussians). Input: an NCore sequence written by `labeler nurec-export` (autolabeler, py123d NCore exporter).
+#
+# Where the values come from:
+# - cameras: the wide cameras only; the tele cameras scored worst in the November runs (21.6-23.9 dB,
+#   autolabeler plan row N10).
+# - LiDAR FOV and lattice time modes: November's train_v4.sh (11 Nov). Top LiDAR el -25.5..15.5, az +-180.
+#   MEMS units measured el -16.6..13.4, az -60..60 in the sensor frame of the export, widened by about
+#   1 degree. A MEMS unit revisits a direction several times per sweep (median 5 ms, p90 37 ms spread per
+#   cell), hence 3 time modes; 1 for the spinning top LiDAR.
+# - static-track visibility check on the front camera: train_v4.sh.
+# - cuboids: the autolabeler's tracks, which the exporter writes as component "autolabel"
+#   (label source AUTOLABEL, as the recipe's track_label_sources expects).
+# - validation on a sample: every 30th frame (3 s apart at 10 Hz) instead of every 3rd, without saved inputs and
+#   videos; the full validation and metric renders took about 20 min on a 20 s clip in November.
+# - the artifact stays uncompressed: kesai/reconstruct_clip.sh compresses it as a stage of its own, so the
+#   loss of the compact scene can be measured against the full one.
+
+defaults:
+  - /apps/prod/Hyperion-10/car2sim_6cam_unstructured_lidar_trajectory_init
+  - _self_
+
+dataset:
+  camera_ids: [ftcam_f0, ftcam_l0, ftcam_r0, ftcam_l1, ftcam_r1, ftcam_l2, ftcam_r2, ftcam_b0]
+  train_camera_ids: [ftcam_f0, ftcam_l0, ftcam_r0, ftcam_l1, ftcam_r1, ftcam_l2, ftcam_r2, ftcam_b0]
+  val_camera_ids: [ftcam_f0, ftcam_l0, ftcam_r0, ftcam_l1, ftcam_r1, ftcam_l2, ftcam_r2, ftcam_b0]
+  lidar_ids: [lidar_top, lidar_front, lidar_back, lidar_side_left, lidar_side_right]
+  train_lidar_ids: [lidar_top, lidar_front, lidar_back, lidar_side_left, lidar_side_right]
+  val_lidar_ids: [lidar_top, lidar_front, lidar_back, lidar_side_left, lidar_side_right]
+  cuboids_component_group: autolabel
+  lidar_unstructured_fov_vert_deg:
+    lidar_top: [-25.5, 15.5]
+    lidar_front: [-17.5, 14.5]
+    lidar_back: [-17.5, 14.5]
+    lidar_side_left: [-17.5, 14.5]
+    lidar_side_right: [-17.5, 14.5]
+  lidar_unstructured_fov_horiz_deg:
+    lidar_top: [-180.0, 180.0]
+    lidar_front: [-61.0, 61.0]
+    lidar_back: [-61.0, 61.0]
+    lidar_side_left: [-61.0, 61.0]
+    lidar_side_right: [-61.0, 61.0]
+  lidar_unstructured_raydrop_lattice_time_modes:
+    lidar_top: 1
+    lidar_front: 3
+    lidar_back: 3
+    lidar_side_left: 3
+    lidar_side_right: 3
+  generate_static_rigid_cuboid_tracks:
+    visibility_check_camera_ids: [ftcam_f0]
+  val_camera_frame_step: 30
+  val_lidar_frame_step: 30
+
+system:
+  test:
+    save_inputs: false
+    save_videos: false

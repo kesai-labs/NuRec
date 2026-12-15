@@ -1,0 +1,27 @@
+# @package _global_
+# The KE:SAI preset with November's budget: 60,000 steps and at most 3,000,000 Gaussians (4M ran out of memory at
+# step 56.8k on the 32 GB card in November, 3M peaked at about 18 GB). The schedules tied to the step count are
+# stretched as November's make_preset.py did (11 Nov). In 26.11 the learning-rate decays, the cosine schedules, the
+# MCMC perturbation and the checkpoint follow dataset.n_samples_per_epoch by themselves; the four fixed numbers
+# below do not (checked on the parsed configs, 15 Dec):
+# - PPISP decay over the whole run: 30000 -> 60000;
+# - MCMC growth from 2/3 of the run, 20000 -> 40000, until 5,000 steps past its end, 35000 -> 65000 (also relocation).
+
+defaults:
+  - car2sim_8cam_5lidar
+  - _self_
+
+dataset:
+  n_samples_per_epoch: 60000
+
+model:
+  post_processing:
+    b:
+      scheduler_decay_max_steps: 60000
+  strategy:
+    add:
+      max_n_gaussians: 3000000
+      start_iteration: 40000
+      end_iteration: 65000
+    relocate:
+      end_iteration: 65000
