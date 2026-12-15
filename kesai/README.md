@@ -7,12 +7,14 @@ moves only the finished result folder to CephFS:
 |---|---|
 | `scene.usdz` | the compact scene (`compress-usdz`, level `$LEVEL`, default 9) |
 | `full.usdz` | the full scene, only with `KEEP_FULL=1` (pilot) |
-| `metrics.json` | PSNR of 5 front-camera frames of the compact scene against the full scene (the compression's loss) |
+| `validation.yaml` | NuRec's validation against the recorded images: PSNR per camera and class. On frames kept out of the training with `HOLDOUT=N` (pilot); otherwise on every 30th frame, which the training has seen too |
+| `compression.json` | PSNR of 5 front-camera frames of the compact scene against the full scene: the compression's loss, not the scene's quality |
 | `preview.mp4` | the front camera over the whole clip, half resolution, from the compact scene |
 | `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s) |
 | `parsed.yaml` | the resolved training config |
-| `commits.json` | NuRec, autolabeler and py123d commits, image digests, clip |
-| `log.txt` | the job's log, with training's own validation metrics |
+| `commits.json` | NuRec, autolabeler and py123d commits, image digests, clip, compression level, colour correction, hold-out |
+| `failed_stages.txt` | only if the compression check or the preview failed; the scene itself is complete |
+| `log.txt` | the job's log |
 
 The stages (`reconstruct_clip.sh`): NCore export of the clip's labels (`labeler nurec-export`: confident tracks only,
 no two-wheelers without a rider), aux data with all CPU threads (`--parallel-mode`), training with
@@ -29,7 +31,8 @@ source skills/nurec/scripts/nurec_dev.sh
 nurec_dev bazelisk build //:load_run_image_oci //apps:load_nurec_tools_image_oci --output_groups=+tarball
 ```
 
-Copy both `tarball.tar` files (paths printed by the build) to the cluster, then there:
+Both files are called `tarball.tar`. Copy them to the cluster as `nurec-run.tar` (from `bazel-bin/load_run_image_oci/`)
+and `nurec-tools.tar` (from `bazel-bin/apps/load_nurec_tools_image_oci/`), then there:
 
 ```bash
 cd <ceph>/kesai-nurec/sif
@@ -46,6 +49,14 @@ curl -L -o torch/hub/checkpoints/alexnet-owt-7be5be79.pth \
 
 The last step: NuRec builds the LPIPS metric at every training start, also when it is switched off, and that loads
 AlexNet. With the file here no job downloads anything. The segmentation weights are inside the tools image.
+
+Check the tools image on a GPU node. It needs the driver's video library (`libnvidia-encode.so.1`), which `--nv` brings
+in, and prints its help if it finds it:
+
+```bash
+srun -p low --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=00:10:00 \
+  apptainer run --nv <ceph>/kesai-nurec/sif/nurec-tools.sif ncore-aux-data --help | head -5
+```
 
 ## Code (on CephFS, once)
 
@@ -70,23 +81,49 @@ cd <ceph>/kesai-nurec/NuRec
 ../autolabeler/.venv/bin/python kesai/make_clip_list.py <label root> ../clips.tsv
 ```
 
-`<label root>` is one autolabeler export (`<out>/<label version>-<recipe hash>`, holding `logs/<split>/<log>`). The
-list is sorted longest first. `clips.skipped.tsv` names every label log left out and why: no `box_attributes.parquet`,
-mean speed under 1 m/s (`--min-speed-mps`), or a camera or LiDAR without frames for over 0.5 s.
+`<label root>` is one autolabeler export (`<out>/<label version>-<recipe hash>`, holding `logs/<split>/<log>`). What is
+labelled of a log is cut evenly into clips of about 60 s (`--clip-s`); anything up to 90 s stays whole. The list is sorted
+longest first. `clips.skipped.tsv` names everything left out and why: labels without `box_attributes.parquet` or its
+`confident` column, a mean speed under 1 m/s (`--min-speed-mps`), or a camera or LiDAR without frames for over 0.5 s.
 
-## Pilot (20 clips)
+A new label version needs a new `OUT_ROOT`: a clip whose folder exists there counts as finished, whatever its labels.
+
+## Pilot (about 20 clips)
+
+Clips of about 30, 60 and 120 s, 7 each, drawn at random but the same on every call:
 
 ```bash
 cd <ceph>/kesai-nurec/NuRec
 mkdir -p logs
-export CLIPS=<ceph>/kesai-nurec/clips.tsv OUT_ROOT=<ceph>/kesai-nurec/scenes SIF_DIR=<ceph>/kesai-nurec/sif \
-  AUTOLABELER=<ceph>/kesai-nurec/autolabeler PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1
-DRY_RUN=1 SLURM_ARRAY_TASK_ID=0 SLURM_JOB_ID=0 SLURM_CPUS_PER_TASK=60 bash kesai/reconstruct_array.sbatch  # check
-sbatch --array=0-19 kesai/reconstruct_array.sbatch
+for s in 30 60 120; do
+  ../autolabeler/.venv/bin/python kesai/make_clip_list.py <label root> ../pilot_$s.tsv --clip-s $s >&2
+  shuf -n 7 --random-source=<(yes) ../pilot_$s.tsv
+done | sort -u > ../pilot.tsv
+wc -l ../pilot.tsv
 ```
 
-November's budget on the same clips, for the comparison: `CONFIG=apps/kesai/car2sim_8cam_5lidar_60k`
-`OUT_ROOT=<ceph>/kesai-nurec/scenes_60k sbatch --array=0-19 kesai/reconstruct_array.sbatch`.
+Then one task alone, as the first real test of the images and of the memory of 60 LiDAR workers:
+
+```bash
+export CLIPS=<ceph>/kesai-nurec/pilot.tsv OUT_ROOT=<ceph>/kesai-nurec/pilot_30k SIF_DIR=<ceph>/kesai-nurec/sif \
+  AUTOLABELER=<ceph>/kesai-nurec/autolabeler PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1 HOLDOUT=10
+DRY_RUN=1 SLURM_ARRAY_TASK_ID=0 SLURM_JOB_ID=0 SLURM_CPUS_PER_TASK=60 bash kesai/reconstruct_array.sbatch  # check
+sbatch --array=0 kesai/reconstruct_array.sbatch
+sacct --name=kesai-nurec -S today --format=JobID%20,State,Elapsed,MaxRSS   # once it has ended
+```
+
+If it finished, the rest, and the same clips with November's budget (60k steps, 3M Gaussians):
+
+```bash
+LAST=$(($(wc -l < $CLIPS) - 1))
+sbatch --array=1-$LAST kesai/reconstruct_array.sbatch
+export CONFIG=apps/kesai/car2sim_8cam_5lidar_60k OUT_ROOT=<ceph>/kesai-nurec/pilot_60k
+sbatch --array=0-$LAST kesai/reconstruct_array.sbatch
+unset CONFIG HOLDOUT KEEP_FULL   # before the full run
+```
+
+`HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the two budgets, and the
+clip lengths, on frames neither has seen.
 
 Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): copy the JSON to
 CephFS and add `COLOR_CORRECTION=<ceph>/kesai-nurec/safead_bgr.json`.
@@ -100,10 +137,16 @@ sacct -n -X --name=kesai-nurec -S today --format=JobID%20,State,ExitCode,Elapsed
 tail -50 logs/kesai-nurec_<job>_<task>.out         # the log of one task
 ```
 
-A failed or preempted task leaves nothing in `scenes/`; submitting the same array again redoes exactly the missing
-clips, since finished ones exit at once.
+A failed task leaves nothing in `OUT_ROOT`. Once no task of the array runs any more, submit the same array again: it redoes
+exactly the missing clips, since finished ones exit at once. Earlier, it would start the running clips a second time.
+
+```bash
+ls <ceph>/kesai-nurec/scenes/*/failed_stages.txt     # scenes without their compression check or preview
+rm -rf <ceph>/kesai-nurec/scenes/.*.partial.*        # copies of cancelled tasks; only while no task runs
+```
 
 ## Full run
 
-In batches of about 200 lines as the labels arrive, e.g. `sbatch --array=20-219 kesai/reconstruct_array.sbatch`. A
-new label batch gets its own clip list (`clips_<n>.tsv`) and the same `OUT_ROOT`.
+With `CLIPS=<ceph>/kesai-nurec/clips.tsv` and `OUT_ROOT=<ceph>/kesai-nurec/scenes`, in batches of about 200 lines as the
+labels arrive, e.g. `sbatch --array=0-199 kesai/reconstruct_array.sbatch`. A new batch of recordings gets its own clip list
+(`clips_<n>.tsv`) and the same `OUT_ROOT`.

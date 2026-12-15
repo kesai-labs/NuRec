@@ -16,6 +16,8 @@
 #   CONFIG       NuRec preset (default apps/kesai/car2sim_8cam_5lidar)
 #   THREADS      CPU threads of the aux data (default: all of this machine)
 #   LEVEL        compression level of the compact scene (default 9)
+#   HOLDOUT      N: keep every Nth camera frame out of the training and validate on those frames (pilot); without
+#                it the validation frames (every 30th) are training frames too
 #   KEEP_FULL    1: keep the full scene too, as full.usdz (pilot)
 #   COLOR_CORRECTION  colour correction JSON for the export; used only for recordings before 14 Dec 2026 16:57
 #   TRAIN_OVERRIDES   extra Hydra overrides of the training, space-separated
@@ -39,8 +41,13 @@ read -r -a TOOLS <<<"$RUN_TOOLS"
 read -r -a LABELER <<<"$RUN_LABELER"
 read -r -a PY <<<"$RUN_PY"
 read -r -a OVERRIDES <<<"${TRAIN_OVERRIDES:-}"
+if [ -n "${HOLDOUT:-}" ]; then
+  OVERRIDES+=("+dataset.samplers.batch_sampler.camera_frame_sampler.exclude_every_n_frames=$HOLDOUT"
+    "dataset.val_camera_frame_step=$HOLDOUT")
+fi
 W=$WORK/$CLIP_ID
-rm -rf "$W" "$OUT_ROOT/.$CLIP_ID.partial."*  # a copy a preempted task left behind
+PARTIAL=$OUT_ROOT/.$CLIP_ID.partial.${SLURM_JOB_ID:-local}
+rm -rf "$W" "$PARTIAL"  # what this job left behind when it was preempted (a requeued job keeps its ID)
 mkdir -p "$W/result"
 exec > >(tee -a "$W/result/log.txt") 2>&1
 echo "== $(date -Is) $CLIP_ID: $LABEL_LOG from $START_S s for $DURATION_S s, $CONFIG, $THREADS threads, on $(hostname)"
@@ -71,12 +78,23 @@ stage() {  # stage NAME CMD...: run, record start and end
   "${@:2}"
   echo "$1 $t0 $(date +%s)" >>"$W/stages.txt"
 }
+extra() {  # a stage whose failure costs only its own file, not the trained scene
+  local failed
+  set +e
+  (set -e; stage "$@")
+  failed=$?
+  set -e
+  if [ $failed != 0 ]; then
+    echo "stage $1 failed"
+    echo "$1" >>"$W/result/failed_stages.txt"
+  fi
+}
 
 # 1) NCore sequence of the clip: confident tracks only, no two-wheelers without a rider
-COLOR=()
+COLOR=() COLOR_JSON=null
 if [ -n "${COLOR_CORRECTION:-}" ]; then
   if [[ "$(basename "$LABEL_LOG")" < "20261214_165700" ]]; then
-    COLOR=(--color-correction "$COLOR_CORRECTION")
+    COLOR=(--color-correction "$COLOR_CORRECTION") COLOR_JSON="\"$COLOR_CORRECTION\""
   else
     echo "no colour correction: recorded from 14 Dec 2026 16:57 on (the camera image may encode differently)"
   fi
@@ -98,30 +116,26 @@ aux() {
 stage aux aux
 echo "aux archives: $(cd "$SEQ_DIR" && ls ./*.aux.*.zarr.itar | tr '\n' ' ')"
 
-# 3) training
-train() {
-  "${NUREC[@]}" main --config-name="$CONFIG" dataset.path="$SEQ_JSON" out_dir="$W/train" mode=train \
-    logger.run_id="$CLIP_ID" "${OVERRIDES[@]}"
-}
-stage train train
+# 3) training, then validation against the recorded images (trainval: "train" alone never validates)
+TRAIN_ARGS=(dataset.path="$SEQ_JSON" out_dir="$W/train" mode=trainval logger.run_id="$CLIP_ID" "${OVERRIDES[@]}")
+stage train "${NUREC[@]}" main --config-name="$CONFIG" "${TRAIN_ARGS[@]}"
 FULL=$(find "$W/train" -name last.usdz | head -1)
-"${NUREC[@]}" export-parsed-config --config-name="$CONFIG" --output "$W/result/parsed.yaml" -- \
-  dataset.path="$SEQ_JSON" out_dir="$W/train" mode=train logger.run_id="$CLIP_ID" "${OVERRIDES[@]}"
+cp "$(find "$W/train" -path '*/val/metrics.yaml' | head -1)" "$W/result/validation.yaml"
+"${NUREC[@]}" export-parsed-config --config-name="$CONFIG" --output "$W/result/parsed.yaml" -- "${TRAIN_ARGS[@]}"
 
 # 4) compact scene
 stage compact "${NUREC[@]}" compress-usdz --input "$FULL" --output "$W/result/scene.usdz" --level "$LEVEL"
 
-# 5) quick check: 5 frames of the front camera from the compact and from the full scene; their PSNR is the loss
-#    of the compression (training's own validation metrics stay in the log)
+# 5) loss of the compression: PSNR between the compact and the full scene on 5 frames of the front camera
 STEP=$(awk -v d="$DURATION_S" 'BEGIN { print int(d * 2) }')  # 10 Hz cameras: 5 frames over the clip
 check() {
   for s in full:"$FULL" compact:"$W/result/scene.usdz"; do
     "${NUREC[@]}" render --artifact-path "${s#*:}" --output-dir "$W/check/${s%%:*}" --camera-id ftcam_f0 \
       --frame-step "$STEP" --replicate-training-views --image-format png
   done
-  "${PY[@]}" "$HERE/compare_renders.py" "$W/check/compact" "$W/check/full" "$W/result/metrics.json"
+  "${PY[@]}" "$HERE/compare_renders.py" "$W/check/compact" "$W/check/full" "$W/result/compression.json"
 }
-stage check check
+extra check check
 
 # 6) preview: the front camera over the whole clip, half resolution, from the compact scene
 preview() {
@@ -129,7 +143,7 @@ preview() {
     --image-scale 0.5 --image-format jpeg --export-video --video-fps 10
   cp "$(find "$W/preview" -name '*.mp4' | head -1)" "$W/result/preview.mp4"
 }
-stage preview preview
+extra preview preview
 
 if [ "${KEEP_FULL:-0}" = 1 ]; then
   cp "$FULL" "$W/result/full.usdz"
@@ -147,6 +161,9 @@ cat >"$W/result/commits.json" <<EOF
   "nurec_run_image": "${NUREC_RUN_IMAGE:-}",
   "nurec_tools_image": "${NUREC_TOOLS_IMAGE:-}",
   "config": "$CONFIG",
+  "compression_level": $LEVEL,
+  "color_correction": $COLOR_JSON,
+  "holdout": ${HOLDOUT:-null},
   "label_log": "$LABEL_LOG",
   "start_s": $START_S,
   "duration_s": $DURATION_S
@@ -158,7 +175,6 @@ cat "$W/result/timing.json"
 # results appear in one step: copy next to the target on the same file system, then rename; a task that loses the
 # race against another task on the same clip drops its copy
 mkdir -p "$OUT_ROOT"
-PARTIAL=$OUT_ROOT/.$CLIP_ID.partial.$(hostname).$$
 cp -r "$W/result" "$PARTIAL"
 if ! mv -T "$PARTIAL" "$OUT_ROOT/$CLIP_ID"; then
   rm -rf "$PARTIAL"

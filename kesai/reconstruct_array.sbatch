@@ -9,8 +9,9 @@
 #   SIF_DIR      nurec-run.sif, nurec-tools.sif, their *.sha256, nurec-commit.txt and torch/ (README, "Images")
 #   AUTOLABELER  autolabeler checkout with its environment synced (README, "Code")
 #   PY123D       py123d checkout of kesai/latest, put before the autolabeler's pinned py123d
+#   NODE_TMP     the node's local disk (default /tmp); the task works in $NODE_TMP/kesai-nurec-<job id>
 #   DRY_RUN=1    print the command of the task instead of running it
-#   and everything reconstruct_clip.sh reads (CONFIG, LEVEL, KEEP_FULL, COLOR_CORRECTION, TRAIN_OVERRIDES).
+#   and everything reconstruct_clip.sh reads (CONFIG, LEVEL, HOLDOUT, KEEP_FULL, COLOR_CORRECTION, ...).
 #SBATCH --job-name=kesai-nurec
 #SBATCH --partition=low
 #SBATCH --gres=gpu:1
@@ -42,22 +43,34 @@ if [ "${DRY_RUN:-0}" != 1 ]; then
   sleep $((SLURM_ARRAY_TASK_ID % 25 * 10))  # staggered starts: 25 jobs starting at once hung a node before
 fi
 
-export WORK=${WORK:-/tmp/kesai-nurec-$SLURM_JOB_ID}
+NODE_TMP=${NODE_TMP:-/tmp}
+export WORK=$NODE_TMP/kesai-nurec-$SLURM_JOB_ID  # never from the environment: it is deleted at the end
 export THREADS=${THREADS:-$SLURM_CPUS_PER_TASK}
-export RUN_NUREC="apptainer run --nv --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
+# --pwd: NuRec's configs open their sensor tables relative to this folder
+export RUN_NUREC="apptainer run --nv --pwd /app/run.runfiles/_main --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
 export RUN_TOOLS="apptainer run --nv --bind $WORK $SIF_DIR/nurec-tools.sif"
 export RUN_LABELER="env PYTHONPATH=$PY123D/src $AUTOLABELER/.venv/bin/labeler"
 export RUN_PY="$AUTOLABELER/.venv/bin/python"
-export NUREC_COMMIT=$(cat "$SIF_DIR/nurec-commit.txt")
-export NUREC_RUN_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-run.sif.sha256")
-export NUREC_TOOLS_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-tools.sif.sha256")
-export AUTOLABELER_COMMIT=$(git -C "$AUTOLABELER" rev-parse HEAD)
-export PY123D_COMMIT=$(git -C "$PY123D" rev-parse HEAD)
+# assigned before they are exported: a missing file or checkout stops the task here
+NUREC_COMMIT=$(cat "$SIF_DIR/nurec-commit.txt")
+NUREC_RUN_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-run.sif.sha256")
+NUREC_TOOLS_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-tools.sif.sha256")
+AUTOLABELER_COMMIT=$(git -C "$AUTOLABELER" rev-parse HEAD)
+PY123D_COMMIT=$(git -C "$PY123D" rev-parse HEAD)
+export NUREC_COMMIT NUREC_RUN_IMAGE NUREC_TOOLS_IMAGE AUTOLABELER_COMMIT PY123D_COMMIT
 CMD=("$HERE/reconstruct_clip.sh" "$CLIP_ID" "$LABEL_LOG" "$START_S" "$DURATION_S" "$OUT_ROOT")
 if [ "${DRY_RUN:-0}" = 1 ]; then
   env | grep -E '^(WORK|THREADS|TORCH_HOME|RUN_[A-Z]+|[A-Z0-9_]+_(COMMIT|IMAGE))=' | sort
   echo "${CMD[*]}"
   exit 0
+fi
+# a killed job cannot clean up: remove the folders of my jobs that SLURM no longer knows
+if LIVE=$(squeue -h -u "$(id -un)" -o %A); then
+  for d in "$NODE_TMP"/kesai-nurec-*; do
+    if [ -O "$d" ] && ! grep -qx "${d##*-}" <<<"$LIVE"; then
+      rm -rf "$d"
+    fi
+  done
 fi
 trap 'rm -rf "$WORK"' EXIT  # the node's disk is free again also after a failure; the log is in the SLURM output
 "${CMD[@]}"
