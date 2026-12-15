@@ -84,6 +84,12 @@ def test_nurec_runs_from_its_own_folder_in_the_image(run, tmp_path: Path) -> Non
     assert "--pwd /app/run.runfiles/_main " in env["RUN_NUREC"]
 
 
+@pytest.mark.parametrize("cpus, threads", [("60", "40"), ("16", "16")])
+def test_the_lidar_workers_fit_the_jobs_memory(run, tmp_path: Path, cpus: str, threads: str) -> None:
+    assert run(SLURM_CPUS_PER_TASK=cpus).returncode == 0
+    assert f"\nTHREADS={threads}\n" in (tmp_path / "env.txt").read_text()
+
+
 def test_a_missing_commit_stops_the_task(run, tmp_path: Path) -> None:
     (tmp_path / "sif" / "nurec-commit.txt").unlink()
     assert run().returncode != 0

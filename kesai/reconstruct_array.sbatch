@@ -45,7 +45,8 @@ fi
 
 NODE_TMP=${NODE_TMP:-/tmp}
 export WORK=$NODE_TMP/kesai-nurec-$SLURM_JOB_ID  # never from the environment: it is deleted at the end
-export THREADS=${THREADS:-$SLURM_CPUS_PER_TASK}
+# one LiDAR worker of the aux data takes up to 2.2 GB of RAM: 40 of them fit in --mem, 60 do not
+export THREADS=${THREADS:-$((SLURM_CPUS_PER_TASK < 40 ? SLURM_CPUS_PER_TASK : 40))}
 # --pwd: NuRec's configs open their sensor tables relative to this folder
 export RUN_NUREC="apptainer run --nv --pwd /app/run.runfiles/_main --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
 export RUN_TOOLS="apptainer run --nv --bind $WORK $SIF_DIR/nurec-tools.sif"
