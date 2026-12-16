@@ -2,16 +2,16 @@
 """The clip list of the KE:SAI reconstructions: one line per clip, longest first, for the SLURM array (task i takes
 line i + 1). Usage: make_clip_list.py LABEL_ROOT OUT.tsv [--clip-s 60] [--min-speed-mps 1.0]
 
-LABEL_ROOT holds the label logs of one autolabeler run, ``<LABEL_ROOT>/logs/<split>/<log>``. The labelled part of a
-log, the span of its box frames, is cut evenly into the number of clips that brings them closest to ``--clip-s``: up
-to 1.5 times that length it stays whole, and a 600 s recording gives ten 60 s clips. A line is ``clip_id  label_log
-start_s  duration_s``; ``start_s`` counts from the log's first ego pose, as ``labeler nurec-export`` takes it, and
-``clip_id`` is the sequence id that export writes plus the clip's length in seconds.
+LABEL_ROOT holds the label logs of one ``labeler export --confident-only``, ``<LABEL_ROOT>/logs/<split>/<log>``. The
+labelled part of a log, the span of its box frames, is cut evenly into the number of clips that brings them closest to
+``--clip-s``: up to 1.5 times that length it stays whole, and a 600 s recording gives ten 60 s clips. A line is
+``clip_id  label_log  start_s  duration_s``; ``start_s`` counts from the log's first ego pose, as py123d's NCore export
+takes it, and ``clip_id`` is the name of the NCore sequence plus the clip's length in seconds.
 
 Left out, with the reason in ``OUT.skipped.tsv``: labels without ``box_attributes.parquet`` or without its
-``confident`` column (older recipes); clips in which the car drives slower than ``--min-speed-mps`` on average, or in
-which one of the 8 wide cameras or 5 LiDARs has no frame for more than 0.5 s. Runs in the autolabeler's environment
-(pyarrow).
+``confident`` column (older recipes), or with unconfident tracks, which would all be reconstructed; clips in which the
+car drives slower than ``--min-speed-mps`` on average, or in which one of the 8 wide cameras or 5 LiDARs has no frame
+for more than 0.5 s. Runs in py123d's environment (pyarrow).
 """
 
 import argparse
@@ -44,6 +44,8 @@ def clips_of(log: Path, clip_s: float, min_speed_mps: float) -> tuple[list[tuple
         return [], ["no box_attributes.parquet"]
     if "confident" not in pq.read_schema(log / "box_attributes.parquet").names:
         return [], ["box_attributes.parquet without confident"]
+    if not all(pq.read_table(log / "box_attributes.parquet", columns=["confident"])["confident"].to_pylist()):
+        return [], ["unconfident tracks: export the labels with --confident-only"]
     frames = _column(log, "box_detections_se3", "timestamp_us")
     ego_ts = _column(log, "ego_state_se3", "timestamp_us")
     position = _column(log, "ego_state_se3", "imu_se3")[:, :3]

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """PSNR of the PNG frames of two render folders, matched by their path inside the folder (any depth): the compact
 scene's renders against the full scene's, so the loss of the compression is known per clip. One PSNR over the pixels
-of all frames. Usage: compare_renders.py PRED_DIR TARGET_DIR OUT.json. Runs in the autolabeler's environment.
+of all frames. Usage: compare_renders.py PRED_DIR TARGET_DIR OUT.json. Runs in py123d's environment.
 """
 
 import json

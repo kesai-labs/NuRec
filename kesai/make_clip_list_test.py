@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The clip list of the KE:SAI reconstructions (``make_clip_list.py``): one line per autolabelled clip that can be
-reconstructed, longest first; every other label log with its reason. Runs in the autolabeler's environment (pyarrow).
+reconstructed, longest first; every other label log with its reason. Runs in py123d's environment (pyarrow).
 """
 
 from pathlib import Path
@@ -23,7 +23,8 @@ def _write(path: Path, columns: dict[str, pa.Array]) -> None:
 
 
 def _label_log(root: Path, name: str, duration_s: float, speed_mps: float, gap_s: tuple[str, float] | None = None,
-               attributes: bool = True, confident: bool = True, stands_s: tuple[float, float] = (0, 0)) -> Path:  # fmt: skip
+               attributes: bool = True, confident: bool | None = True,
+               stands_s: tuple[float, float] = (0, 0)) -> Path:  # fmt: skip
     """A label log whose recording starts 1 s before its box frames (10 Hz for ``duration_s``) and ends 1 s after
     them; the car drives straight at ``speed_mps``, and stands between the two times ``stands_s``; ``gap_s``: a
     sensor without frames for 1 s from that time."""
@@ -46,8 +47,8 @@ def _label_log(root: Path, name: str, duration_s: float, speed_mps: float, gap_s
     _write(log / "box_detections_se3.arrow", {"box_detections_se3.timestamp_us": pa.array(boxes_us)})
     if attributes:
         columns = {"timestamp_us": pa.array(boxes_us), "track_token": ["a"] * len(boxes_us)}
-        if confident:
-            columns["confident"] = [True] * len(boxes_us)
+        if confident is not None:
+            columns["confident"] = [True] * (len(boxes_us) - 1) + [confident]
         pq.write_table(pa.table(columns), log / "box_attributes.parquet")
     return log
 
@@ -71,7 +72,8 @@ def test_a_standing_clip_a_sensor_gap_and_missing_attributes_are_left_out_with_t
     standing = _label_log(root, "20260716_120000_01", 30.0, 0.2)
     gap = _label_log(root, "20260716_130000_01", 30.0, 8.0, gap_s=("camera.ftcam_l1", 10.0))
     unlabelled = _label_log(root, "20260716_140000_01", 30.0, 8.0, attributes=False)
-    old = _label_log(root, "20260716_150000_01", 30.0, 8.0, confident=False)
+    old = _label_log(root, "20260716_150000_01", 30.0, 8.0, confident=None)
+    uncut = _label_log(root, "20260716_160000_01", 30.0, 8.0, confident=False)
 
     main([str(root), str(tmp_path / "clips.tsv")])
 
@@ -82,6 +84,7 @@ def test_a_standing_clip_a_sensor_gap_and_missing_attributes_are_left_out_with_t
         str(gap): "1 s to 31 s: camera.ftcam_l1: 1.0 s without frames",
         str(unlabelled): "no box_attributes.parquet",
         str(old): "box_attributes.parquet without confident",
+        str(uncut): "unconfident tracks: export the labels with --confident-only",
     }
 
 

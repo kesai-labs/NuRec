@@ -44,7 +44,6 @@ def run(tmp_path: Path):
             "CLIPS": str(tmp_path / "clips.tsv"),
             "OUT_ROOT": str(tmp_path / "out"),
             "SIF_DIR": str(tmp_path / "sif"),
-            "AUTOLABELER": str(REPO),
             "PY123D": str(REPO),
             **extra,
         }
@@ -88,6 +87,13 @@ def test_nurec_runs_from_its_own_folder_in_the_image(run, tmp_path: Path) -> Non
 def test_the_lidar_workers_fit_the_jobs_memory(run, tmp_path: Path, cpus: str, threads: str) -> None:
     assert run(SLURM_CPUS_PER_TASK=cpus).returncode == 0
     assert f"\nTHREADS={threads}\n" in (tmp_path / "env.txt").read_text()
+
+
+def test_py123d_s_own_environment_exports(run, tmp_path: Path) -> None:
+    assert run().returncode == 0
+    env = dict(line.split("=", 1) for line in (tmp_path / "env.txt").read_text().splitlines() if "=" in line)
+    assert env["RUN_EXPORT"] == f"{REPO}/.venv/bin/py123d-export-ncore"
+    assert env["RUN_PY"] == f"{REPO}/.venv/bin/python"
 
 
 def test_a_missing_commit_stops_the_task(run, tmp_path: Path) -> None:

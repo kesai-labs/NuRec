@@ -7,8 +7,7 @@
 #   CLIPS        the clip list (TSV)
 #   OUT_ROOT     results on CephFS, one folder per clip
 #   SIF_DIR      nurec-run.sif, nurec-tools.sif, their *.sha256, nurec-commit.txt and torch/ (README, "Images")
-#   AUTOLABELER  autolabeler checkout with its environment synced (README, "Code")
-#   PY123D       py123d checkout of kesai/latest, put before the autolabeler's pinned py123d
+#   PY123D       py123d checkout with its environment synced (README, "Code")
 #   NODE_TMP     the node's local disk (default /tmp); the task works in $NODE_TMP/kesai-nurec-<job id>
 #   DRY_RUN=1    print the command of the task instead of running it
 #   and everything reconstruct_clip.sh reads (CONFIG, LEVEL, HOLDOUT, KEEP_FULL, COLOR_CORRECTION, ...).
@@ -21,7 +20,7 @@
 #SBATCH --requeue
 #SBATCH --output=logs/%x_%A_%a.out
 set -euo pipefail
-: "${CLIPS:?}" "${OUT_ROOT:?}" "${SIF_DIR:?}" "${AUTOLABELER:?}" "${PY123D:?}"
+: "${CLIPS:?}" "${OUT_ROOT:?}" "${SIF_DIR:?}" "${PY123D:?}"
 HERE=${SLURM_SUBMIT_DIR:-$(pwd)}/kesai
 LINE=$(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$CLIPS")
 if [ -z "$LINE" ]; then
@@ -50,15 +49,14 @@ export THREADS=${THREADS:-$((SLURM_CPUS_PER_TASK < 40 ? SLURM_CPUS_PER_TASK : 40
 # --pwd: NuRec's configs open their sensor tables relative to this folder
 export RUN_NUREC="apptainer run --nv --pwd /app/run.runfiles/_main --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
 export RUN_TOOLS="apptainer run --nv --bind $WORK $SIF_DIR/nurec-tools.sif"
-export RUN_LABELER="env PYTHONPATH=$PY123D/src $AUTOLABELER/.venv/bin/labeler"
-export RUN_PY="$AUTOLABELER/.venv/bin/python"
+export RUN_EXPORT="$PY123D/.venv/bin/py123d-export-ncore"
+export RUN_PY="$PY123D/.venv/bin/python"
 # assigned before they are exported: a missing file or checkout stops the task here
 NUREC_COMMIT=$(cat "$SIF_DIR/nurec-commit.txt")
 NUREC_RUN_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-run.sif.sha256")
 NUREC_TOOLS_IMAGE=$(cut -d' ' -f1 "$SIF_DIR/nurec-tools.sif.sha256")
-AUTOLABELER_COMMIT=$(git -C "$AUTOLABELER" rev-parse HEAD)
 PY123D_COMMIT=$(git -C "$PY123D" rev-parse HEAD)
-export NUREC_COMMIT NUREC_RUN_IMAGE NUREC_TOOLS_IMAGE AUTOLABELER_COMMIT PY123D_COMMIT
+export NUREC_COMMIT NUREC_RUN_IMAGE NUREC_TOOLS_IMAGE PY123D_COMMIT
 CMD=("$HERE/reconstruct_clip.sh" "$CLIP_ID" "$LABEL_LOG" "$START_S" "$DURATION_S" "$OUT_ROOT")
 if [ "${DRY_RUN:-0}" = 1 ]; then
   env | grep -E '^(WORK|THREADS|TORCH_HOME|RUN_[A-Z]+|[A-Z0-9_]+_(COMMIT|IMAGE))=' | sort

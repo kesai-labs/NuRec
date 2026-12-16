@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""How reconstruct_clip.sh hands over its result, with stand-ins for NuRec, the aux tools and the labeler."""
+"""How reconstruct_clip.sh hands over its result, with stand-ins for NuRec, the aux tools and py123d's export."""
 
 import json
 import os
@@ -24,7 +24,8 @@ echo "$*" >> "$CALLS"
 value() { for a in "$@"; do [[ $a == "$KEY="* ]] && echo "${a#*=}" && return; done; }
 after() { while [ $# -gt 0 ]; do [ "$1" = "$KEY" ] && echo "$2" && return; shift; done; }
 case $1 in
-  nurec-export) mkdir -p "$3/seq"; touch "$3/seq/seq.json"; echo "$3/seq/seq.json" ;;
+  log_dir=*)
+    id=$(KEY=config.sequence_id value "$@"); d=$(KEY=output_dir value "$@")/$id; mkdir -p "$d"; touch "$d/$id.json" ;;
   ncore-aux-data) cp "$AUX"/*.itar "$(KEY=--output-dir value "$@")" ;;
   main)
     d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/artifacts" "$d/val"
@@ -56,14 +57,18 @@ def run(tmp_path: Path):
     write_aux(aux / "seq.aux.egomask.zarr.itar", "egomask", frames)
 
     def _run(
-        at_preview: str = "true", log: str = "20260716_143503_01", duration_s: str = "30.000", **extra: str
+        at_preview: str = "true",
+        log: str = "20260716_143503_01",
+        duration_s: str = "30.000",
+        clip: str = "clip",
+        **extra: str,
     ) -> subprocess.CompletedProcess:
         stand_in = f"bash {tmp_path / 'stand_in.sh'}"
         env = {
             "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
             "RUN_NUREC": stand_in,
             "RUN_TOOLS": stand_in,
-            "RUN_LABELER": stand_in,
+            "RUN_EXPORT": stand_in,
             "RUN_PY": sys.executable,
             "WORK": str(tmp_path / "work"),
             "FRAME": str(tmp_path / "frame.png"),
@@ -75,7 +80,7 @@ def run(tmp_path: Path):
             "CUDA_VISIBLE_DEVICES": "3",
             **extra,
         }
-        args = ["clip", f"/logs/{log}", "0.000", duration_s, str(tmp_path / "out")]
+        args = [clip, f"/logs/{log}", "0.000", duration_s, str(tmp_path / "out")]
         return subprocess.run([SCRIPT, *args], env=env, capture_output=True, text=True)
 
     return _run
@@ -137,7 +142,24 @@ def test_colour_correction_stops_at_the_recordings_of_14_december_1657(
 ) -> None:
     assert run(log=log).returncode == 0
     export = (tmp_path / "calls.txt").read_text().splitlines()[0]
-    assert export.startswith("nurec-export") and ("--color-correction /color.json" in export) == corrected
+    assert export.startswith("log_dir=") and (" config.color_correction=/color.json" in export) == corrected
+
+
+def test_py123d_exports_the_clip_of_the_label_log(run, tmp_path: Path) -> None:
+    result = run(clip="kesai-20260716_143503_01-00425015-030")
+    assert result.returncode == 0, result.stdout + result.stderr
+    (export,) = _calls(tmp_path, "log_dir=")
+    sequence = "kesai-20260716_143503_01-00425015"  # it ends in a digit of the start time, which AlpaSim needs
+    assert export.split()[:5] == [
+        "log_dir=/logs/20260716_143503_01",
+        f"output_dir={tmp_path}/work/kesai-20260716_143503_01-00425015-030/ncore",
+        f"config.sequence_id={sequence}",
+        "config.start_s=0.000",
+        "config.duration_s=30.000",
+    ]
+    assert f" config.cameras=[{','.join(CAMERAS)}] " in export and "lidar_side_right]" in export
+    (train,) = _calls(tmp_path, "main")
+    assert f"/ncore/{sequence}/{sequence}.json " in train
 
 
 def _calls(tmp_path: Path, command: str) -> list[str]:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# One autolabelled KE:SAI clip, end to end: NCore export of its labels (autolabeler), NuRec aux data, training,
+# One autolabelled KE:SAI clip, end to end: NCore export of its label log (py123d), NuRec aux data, training,
 # compact scene, a quick check, a preview. Everything happens in $WORK (the job's local disk). The result appears in
 # OUT_ROOT/CLIP_ID through one mv of a finished folder, so a failed or preempted job leaves nothing there, and a
 # finished clip is skipped at once.
@@ -10,8 +10,8 @@
 # Environment:
 #   RUN_NUREC    command prefix for NuRec's //:run       (cluster: apptainer run --nv ... nurec-run.sif)
 #   RUN_TOOLS    command prefix for //apps:nurec_tools   (cluster: apptainer run --nv ... nurec-tools.sif)
-#   RUN_LABELER  command prefix for the autolabeler's `labeler`
-#   RUN_PY       Python of the autolabeler's environment (numpy, Pillow, ncore), for ego_masks.py and compare_renders.py
+#   RUN_EXPORT   command prefix for py123d's NCore export (cluster: py123d/.venv/bin/py123d-export-ncore)
+#   RUN_PY       Python of py123d's environment (numpy, Pillow, ncore), for ego_masks.py and compare_renders.py
 #   WORK         work folder on local disk; deleted at the end unless KEEP_WORK=1
 #   CONFIG       NuRec preset (default apps/kesai/car2sim_8cam_5lidar)
 #   THREADS      CPU threads of the aux data (default: all of this machine)
@@ -22,7 +22,7 @@
 #   COLOR_CORRECTION  colour correction JSON for the export; used only for recordings before 14 Dec 2026 16:57
 #   TRAIN_OVERRIDES   extra Hydra overrides of the training, space-separated
 #   MEM_PROBE    command that prints the RAM in use in MiB (default: RSS of this script's process tree)
-#   NUREC_COMMIT, AUTOLABELER_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
+#   NUREC_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
 set -euo pipefail
 CLIP_ID=$1 LABEL_LOG=$2 START_S=$3 DURATION_S=$4 OUT_ROOT=$5
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -38,7 +38,7 @@ if [ -d "$OUT_ROOT/$CLIP_ID" ]; then
 fi
 read -r -a NUREC <<<"$RUN_NUREC"
 read -r -a TOOLS <<<"$RUN_TOOLS"
-read -r -a LABELER <<<"$RUN_LABELER"
+read -r -a EXPORT <<<"$RUN_EXPORT"
 read -r -a PY <<<"$RUN_PY"
 # the Gaussians start from every 2nd LiDAR sweep, over 90 s from fewer: NuRec puts all of these points on the GPU,
 # measured 0.6 GB per second of clip at every 2nd sweep, so 56 to 70 GB for 90 s
@@ -96,23 +96,22 @@ extra() {  # a stage whose failure costs only its own file, not the trained scen
   fi
 }
 
-# 1) NCore sequence of the clip: confident tracks only, no two-wheelers without a rider
+# 1) NCore sequence of the clip, with all boxes of the label log except parked two-wheelers
 COLOR=() COLOR_JSON=null
 if [ -n "${COLOR_CORRECTION:-}" ]; then
   if [[ "$(basename "$LABEL_LOG")" < "20261214_165700" ]]; then
-    COLOR=(--color-correction "$COLOR_CORRECTION") COLOR_JSON="\"$COLOR_CORRECTION\""
+    COLOR=("config.color_correction=$COLOR_CORRECTION") COLOR_JSON="\"$COLOR_CORRECTION\""
   else
     echo "no colour correction: recorded from 14 Dec 2026 16:57 on (the camera image may encode differently)"
   fi
 fi
-export_clip() {
-  "${LABELER[@]}" nurec-export "$LABEL_LOG" "$W/ncore" --start-s "$START_S" --duration-s "$DURATION_S" \
-    --work-dir "$W/cut" "${COLOR[@]}" | tee "$W/export.txt"
-}
-stage export export_clip
-SEQ_JSON=$(tail -1 "$W/export.txt")
-SEQ_DIR=$(dirname "$SEQ_JSON")
-rm -rf "$W/cut"
+list() { local IFS=,; echo "[$*]"; }
+SEQ_ID=${CLIP_ID%-*}  # kesai-<log>-<start in ms>: without the clip's length
+stage export "${EXPORT[@]}" log_dir="$LABEL_LOG" output_dir="$W/ncore" config.sequence_id="$SEQ_ID" \
+  config.start_s="$START_S" config.duration_s="$DURATION_S" config.cameras="$(list "${CAMERAS[@]}")" \
+  config.lidars="$(list "${LIDARS[@]}")" "${COLOR[@]}"
+SEQ_DIR=$W/ncore/$SEQ_ID
+SEQ_JSON=$SEQ_DIR/$SEQ_ID.json
 
 # 2) aux data: camera segmentation, ego masks, LiDAR segmentation of all 5 LiDARs, spread over $THREADS threads
 aux() {
@@ -167,7 +166,6 @@ awk 'NR == FNR { t[NR] = $1; v[NR] = $2; m[NR] = $3; n = NR; next }
 cat >"$W/result/commits.json" <<EOF
 {
   "nurec": "${NUREC_COMMIT:-}",
-  "autolabeler": "${AUTOLABELER_COMMIT:-}",
   "py123d": "${PY123D_COMMIT:-}",
   "nurec_run_image": "${NUREC_RUN_IMAGE:-}",
   "nurec_tools_image": "${NUREC_TOOLS_IMAGE:-}",

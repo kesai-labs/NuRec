@@ -12,12 +12,13 @@ moves only the finished result folder to CephFS:
 | `preview.mp4` | the front camera over the whole clip, half resolution, from the compact scene |
 | `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s) |
 | `parsed.yaml` | the resolved training config |
-| `commits.json` | NuRec, autolabeler and py123d commits, image digests, clip, compression level, colour correction, hold-out |
+| `commits.json` | NuRec and py123d commits, image digests, label log (its folder names the autolabeler's recipe), clip, compression level, colour correction, hold-out |
 | `failed_stages.txt` | only if the compression check or the preview failed; the scene itself is complete |
 | `log.txt` | the job's log |
 
-The stages (`reconstruct_clip.sh`): NCore export of the clip's labels (`labeler nurec-export`: confident tracks only,
-no two-wheelers without a rider), aux data with all CPU threads (`--parallel-mode`), training with
+The labels are 123D logs from the autolabeler, written without the tracks it is not confident in (`labeler export
+--confident-only`). The stages (`reconstruct_clip.sh`): NCore export of the label log (`py123d-export-ncore`, which leaves
+out parked two-wheelers: NuRec treats every two-wheeler as moving), aux data with all CPU threads (`--parallel-mode`), training with
 `configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps, at most 2M Gaussians; `_60k` for November's budget), compact
 scene, quick check, preview.
 
@@ -60,31 +61,37 @@ srun -p low --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=00:10:00 \
 
 ## Code (on CephFS, once)
 
-The branches `kesai/reconstruction` (NuRec), `feat/nurec-export` (autolabeler) and `kesai/latest` (py123d) exist
-only on the workstation until they are pushed.
+py123d's `kesai/latest` is the union of our open py123d branches and stays off GitHub, so it comes as a file. On the
+workstation:
+
+```bash
+git -C /home/user2/code/py123d-latest bundle create /home/user2/data/py123d-latest.bundle kesai/latest
+```
+
+Copy the file to `<ceph>/kesai-nurec/`, then on the cluster:
 
 ```bash
 cd <ceph>/kesai-nurec
 git clone -b kesai/reconstruction https://github.com/kesai-labs/NuRec.git
-git clone -b feat/nurec-export https://github.com/kesai-labs/autolabeler.git autolabeler
-git clone -b kesai/latest https://github.com/kesai-labs/py123d.git
-(cd autolabeler && uv sync --extra py123d --extra nurec)
+git clone -b kesai/latest py123d-latest.bundle py123d
+(cd py123d && uv venv --python 3.12 && uv pip install -e ".[ncore]")
 ```
 
-The jobs call `autolabeler/.venv/bin/labeler` directly, so they never sync the environment at the same time.
-`PY123D` goes before the autolabeler's pinned py123d until the autolabeler pins `kesai/latest`.
+The jobs call `py123d/.venv/bin/py123d-export-ncore` directly, so they never sync the environment at the same time. They
+do not need the autolabeler, only its label logs.
 
 ## Clip list
 
 ```bash
 cd <ceph>/kesai-nurec/NuRec
-../autolabeler/.venv/bin/python kesai/make_clip_list.py <label root> ../clips.tsv
+../py123d/.venv/bin/python kesai/make_clip_list.py <label root> ../clips.tsv
 ```
 
-`<label root>` is one autolabeler export (`<out>/<label version>-<recipe hash>`, holding `logs/<split>/<log>`). What is
-labelled of a log is cut evenly into clips of about 60 s (`--clip-s`); anything up to 90 s stays whole. The list is sorted
-longest first. `clips.skipped.tsv` names everything left out and why: labels without `box_attributes.parquet` or its
-`confident` column, a mean speed under 1 m/s (`--min-speed-mps`), or a camera or LiDAR without frames for over 0.5 s.
+`<label root>` is one `labeler export --confident-only` (`<out>/<label version>-<recipe hash>_confident`, holding
+`logs/<split>/<log>`). What is labelled of a log is cut evenly into clips of about 60 s (`--clip-s`); anything up to 90 s
+stays whole. The list is sorted longest first. `clips.skipped.tsv` names everything left out and why: labels without
+`box_attributes.parquet` or its `confident` column, labels that still hold unconfident tracks, a mean speed under 1 m/s
+(`--min-speed-mps`), or a camera or LiDAR without frames for over 0.5 s.
 
 A new label version needs a new `OUT_ROOT`: a clip whose folder exists there counts as finished, whatever its labels.
 
@@ -96,17 +103,17 @@ Clips of about 30, 60 and 120 s, 7 each, drawn at random but the same on every c
 cd <ceph>/kesai-nurec/NuRec
 mkdir -p logs
 for s in 30 60 120; do
-  ../autolabeler/.venv/bin/python kesai/make_clip_list.py <label root> ../pilot_$s.tsv --clip-s $s >&2
+  ../py123d/.venv/bin/python kesai/make_clip_list.py <label root> ../pilot_$s.tsv --clip-s $s >&2
   shuf -n 7 --random-source=<(yes) ../pilot_$s.tsv
 done | sort -u > ../pilot.tsv
 wc -l ../pilot.tsv
 ```
 
-Then one task alone, as the first real test of the images and of the memory of 60 LiDAR workers:
+Then one task alone, as the first real test of the images and of the memory of 40 LiDAR workers:
 
 ```bash
 export CLIPS=<ceph>/kesai-nurec/pilot.tsv OUT_ROOT=<ceph>/kesai-nurec/pilot_30k SIF_DIR=<ceph>/kesai-nurec/sif \
-  AUTOLABELER=<ceph>/kesai-nurec/autolabeler PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1 HOLDOUT=10
+  PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1 HOLDOUT=10
 export TRAIN_OVERRIDES="dataset.n_val_image_resolution.subsample=1"   # validate on full-resolution images
 DRY_RUN=1 SLURM_ARRAY_TASK_ID=0 SLURM_JOB_ID=0 SLURM_CPUS_PER_TASK=60 bash kesai/reconstruct_array.sbatch  # check
 sbatch --array=0 kesai/reconstruct_array.sbatch

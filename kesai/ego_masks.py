@@ -4,7 +4,7 @@
 NuRec's own estimate finds only the hood in the front camera. The rear, corner and side cameras see the car too, and
 without a mask the training builds it into the scene. A pixel is our own car where the camera segmentation says so in
 at least half of the frames; only areas that reach the image border and cover more than 0.05% of it count. NuRec's
-estimate is added. Usage: ego_masks.py SEQ_DIR OUT_DIR CAMERA... Runs in the autolabeler's environment.
+estimate is added. Usage: ego_masks.py SEQ_DIR OUT_DIR CAMERA... Runs in py123d's environment.
 """
 
 import io
