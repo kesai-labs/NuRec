@@ -139,8 +139,11 @@ unset CONFIG HOLDOUT KEEP_FULL TRAIN_OVERRIDES   # before the full run
 `HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the three, and the clip
 lengths, on frames none has seen.
 
-Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): copy the JSON to
-CephFS and add `COLOR_CORRECTION=<ceph>/kesai-nurec/safead_bgr.json`.
+Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): py123d holds the method
+and the JSON all values of our cameras (matrix, brightness and black offset). Copy
+`/home/user2/data/color_comparison/loading_test/matrices/kesai_color_corrections.json` from the workstation to CephFS and
+add `COLOR_CORRECTION=<ceph>/kesai-nurec/kesai_color_corrections.json`. A file without brightness and black offset
+(`safead_bgr.json`) gives images that are too dark, without an error.
 
 ## Progress and failures
 

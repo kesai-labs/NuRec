@@ -109,7 +109,7 @@ list() { local IFS=,; echo "[$*]"; }
 SEQ_ID=${CLIP_ID%-*}  # kesai-<log>-<start in ms>: without the clip's length
 stage export "${EXPORT[@]}" log_dir="$LABEL_LOG" output_dir="$W/ncore" config.sequence_id="$SEQ_ID" \
   config.start_s="$START_S" config.duration_s="$DURATION_S" config.cameras="$(list "${CAMERAS[@]}")" \
-  config.lidars="$(list "${LIDARS[@]}")" "${COLOR[@]}"
+  config.lidars="$(list "${LIDARS[@]}")" config.rolling_shutter_us=30559 "${COLOR[@]}"  # readout of our cameras
 SEQ_DIR=$W/ncore/$SEQ_ID
 SEQ_JSON=$SEQ_DIR/$SEQ_ID.json
 

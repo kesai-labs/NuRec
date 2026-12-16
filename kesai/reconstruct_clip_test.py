@@ -158,6 +158,7 @@ def test_py123d_exports_the_clip_of_the_label_log(run, tmp_path: Path) -> None:
         "config.duration_s=30.000",
     ]
     assert f" config.cameras=[{','.join(CAMERAS)}] " in export and "lidar_side_right]" in export
+    assert " config.rolling_shutter_us=30559" in export  # our cameras' readout; py123d's default is a global shutter
     (train,) = _calls(tmp_path, "main")
     assert f"/ncore/{sequence}/{sequence}.json " in train
 
