@@ -322,3 +322,14 @@ def test_a_reconstruction_that_finds_no_export_says_it_exports_itself(run, tmp_p
     result = run(EXPORT_ROOT=str(tmp_path / "exports"))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "exporting here" in result.stdout and len(_calls(tmp_path, "log_dir=")) == 1
+
+
+@pytest.mark.parametrize(
+    "duration_s, scale", [("20.000", "1.00"), ("30.000", "1.00"), ("45.000", "1.50"), ("119.960", "4.00")]
+)
+def test_a_long_clip_trains_with_the_budget_of_its_30_second_pieces(
+    run, tmp_path: Path, duration_s: str, scale: str
+) -> None:
+    assert run(duration_s=duration_s).returncode == 0
+    for call in _calls(tmp_path, "main") + _calls(tmp_path, "export-parsed-config"):
+        assert f" kesai_budget.scale={scale} " in f"{call} "

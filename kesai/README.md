@@ -17,15 +17,16 @@ moves only the finished result folder to CephFS:
 | `log.txt` | the job's log |
 
 The labels are 123D logs from the autolabeler, written without the tracks it is not confident in (`labeler export
---confident-only`). The stages (`reconstruct_clip.sh`): NCore export of the label log (`py123d-export-ncore`, which leaves
-out parked two-wheelers: NuRec treats every two-wheeler as moving), aux data with all CPU threads (`--parallel-mode`), training with
-`configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps, at most 2M Gaussians; `_60k` for November's budget), compact
-scene, quick check, preview. The export needs no GPU, so it runs first, as an array of its own that asks for no GPU
-(`export_array.sbatch`, 8 CPUs and 16 GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT` until its reconstruction task
-copies it to its node; it is removed there once the scene is finished (`KEEP_EXPORT=1` keeps it for the next variant). An
-export made from other labels or another py123d commit is never used: it is exported again.
-The export's log ends with its size (`exported: ...`). Without a waiting export the reconstruction exports the clip itself.
-NuRec's six starts per clip share one Apptainer instance.
+--confident-only`). The stages (`reconstruct_clip.sh`): NCore export of the label log (`py123d-export-ncore`, which
+leaves out parked two-wheelers: NuRec treats every two-wheeler as moving), aux data with all CPU threads
+(`--parallel-mode`), training with `configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps and at most 2M Gaussians per
+30 s of clip, so a 120 s clip gets 120k and 8M; `_60k` for November's budget), compact scene, quick check, preview. The
+export needs no GPU, so it runs first, as an array of its own that asks for no GPU (`export_array.sbatch`, 8 CPUs and 16
+GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT` until its reconstruction task copies it to
+its node; it is removed there once the scene is finished (`KEEP_EXPORT=1` keeps it for the next variant). An export made
+from other labels or another py123d commit is never used: it is exported again. The export's log ends with its size
+(`exported: ...`). Without a waiting export the reconstruction exports the clip itself. NuRec's six starts per clip
+share one Apptainer instance.
 
 Paths in angle brackets are yours to fill in.
 
@@ -126,7 +127,7 @@ sbatch --array=0 --dependency=aftercorr:$EXPORTS --kill-on-invalid-dep=yes kesai
 sacct --name=kesai-export,kesai-nurec -S today --format=JobID%20,JobName,State,Elapsed,MaxRSS   # once it has ended
 ```
 
-If it finished, the rest, the same clips with November's budget (60k steps, 3M Gaussians), and that budget with
+If it finished, the rest, the same clips with November's budget (60k steps and 3M Gaussians per 30 s), and that budget with
 November's full-resolution training: random 960x540 crops of the 1920x1080 images, where the preset trains on whole
 images at half resolution. November's best scenes used both, but neither was measured on its own.
 

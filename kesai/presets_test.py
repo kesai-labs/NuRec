@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Settings without which no KE:SAI clip finishes its training."""
 
+import os
+
 from pathlib import Path
 
+import pytest
 import yaml
+
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 
 
 PRESET = yaml.safe_load((Path(__file__).parents[1] / "configs/apps/kesai/car2sim_8cam_5lidar.yaml").read_text())
@@ -19,3 +25,27 @@ def test_the_gaussians_start_from_every_second_sweep() -> None:
     # all sweeps of 5 LiDARs over 30 s are 354 million points on the GPU at once: out of memory at 32 GB
     layers = PRESET["model"]["layers"]
     assert {name: layers[name]["initialization"]["step_frame"] for name in layers} == {"background": 2, "road": 2}
+
+
+def _compose(preset: str, *overrides: str):
+    """The preset as NuRec composes it, with the two of NuRec's resolvers it uses (nurec/config/resolvers.py)."""
+    OmegaConf.register_new_resolver("eval", eval, replace=True)
+    OmegaConf.register_new_resolver("add", lambda a, b: a + b, replace=True)
+    with initialize_config_dir(config_dir=os.fspath(Path(__file__).parents[1] / "configs"), version_base=None):
+        return compose(config_name=f"apps/kesai/{preset}", overrides=list(overrides))
+
+
+@pytest.mark.parametrize("preset, steps, gaussians", [("car2sim_8cam_5lidar", 30000, 2_000_000),
+                                                      ("car2sim_8cam_5lidar_60k", 60000, 3_000_000)])  # fmt: skip
+@pytest.mark.parametrize("scale", [1, 4])
+def test_a_clip_gets_the_steps_and_gaussians_of_its_30_second_pieces(
+    preset: str, steps: int, gaussians: int, scale: int
+) -> None:
+    # 120 s with the budget of 30 s: each training image was seen 3.5 times instead of 14, and the scene blurred
+    cfg = _compose(preset, f"kesai_budget.scale={scale}")
+    n = steps * scale
+    assert cfg.dataset.n_samples_per_epoch == n
+    assert cfg.model.post_processing.b.scheduler_decay_max_steps == n  # PPISP decays over the whole run
+    add = cfg.model.strategy.add  # MCMC grows from 2/3 of the run until 5,000 steps past its end
+    assert (add.max_n_gaussians, add.start_iteration, add.end_iteration) == (gaussians * scale, n * 2 // 3, n + 5000)
+    assert cfg.model.strategy.relocate.end_iteration == n + 5000

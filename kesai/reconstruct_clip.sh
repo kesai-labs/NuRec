@@ -74,6 +74,8 @@ fi
 STEP_FRAME=$(awk -v d="$DURATION_S" 'BEGIN { s = int(d / 45); if (s * 45 < d) s++; print (s > 2 ? s : 2) }')
 OVERRIDES=("model.layers.background.initialization.step_frame=$STEP_FRAME"
   "model.layers.road.initialization.step_frame=$STEP_FRAME")
+# the steps and Gaussians of the preset are per 30 s: a longer clip gets those of its 30 s pieces
+OVERRIDES+=("kesai_budget.scale=$(awk -v d="$DURATION_S" 'BEGIN { printf "%.2f", (d > 30 ? d / 30 : 1) }')")
 read -r -a EXTRA_OVERRIDES <<<"${TRAIN_OVERRIDES:-}"
 OVERRIDES+=("${EXTRA_OVERRIDES[@]}")
 if [ -n "${HOLDOUT:-}" ]; then

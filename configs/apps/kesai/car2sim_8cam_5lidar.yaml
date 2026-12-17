@@ -1,7 +1,7 @@
 # @package _global_
 # KE:SAI car: 8 wide f-theta cameras, the RoboSense top LiDAR and 4 MEMS LiDARs, on NuRec 26.11's H10
 # model-free LiDAR recipe with trajectory initialisation (30,000 steps, MCMC with at most 2,000,000
-# Gaussians). Input: an NCore sequence written by `labeler nurec-export` (autolabeler, py123d NCore exporter).
+# Gaussians, per 30 s of clip). Input: an NCore sequence written by `labeler nurec-export` (autolabeler, py123d NCore exporter).
 #
 # Where the values come from:
 # - cameras: the wide cameras only; the tele cameras scored worst in the November runs (21.6-23.9 dB,
@@ -20,6 +20,11 @@
 #   (label source AUTOLABEL, as the recipe's track_label_sources expects).
 # - validation on a sample: every 30th frame (3 s apart at 10 Hz) instead of every 3rd, without saved inputs and
 #   videos; the full validation and metric renders took about 20 min on a 20 s clip in November.
+# - the budget grows with the clip: kesai/reconstruct_clip.sh sets kesai_budget.scale to the clip's length / 30 s (at
+#   least 1), so a long clip gets the steps and Gaussians of its 30 s pieces. With the budget of 30 s, a 120 s clip saw
+#   each training image 3.5 times instead of 14 and blurred (job 15532). The schedules tied to the step count follow
+#   dataset.n_samples_per_epoch by themselves in 26.11, except PPISP's decay and MCMC's growth and relocation, set below
+#   as November's make_preset.py stretched them: growth from 2/3 of the run until 5,000 steps past its end.
 # - the artifact stays uncompressed: kesai/reconstruct_clip.sh compresses it as a stage of its own, so the
 #   loss of the compact scene can be measured against the full one.
 
@@ -61,6 +66,12 @@ dataset:
         subsample: 2
   val_camera_frame_step: 30
   val_lidar_frame_step: 30
+  n_samples_per_epoch: ${eval:'int(${kesai_budget.steps} * ${kesai_budget.scale})'}
+
+kesai_budget:  # per 30 s of clip; NuRec's schema ignores this key, the values below take it in
+  steps: 30000
+  gaussians: 2000000
+  scale: 1
 
 model:
   layers:
@@ -70,6 +81,16 @@ model:
     road:
       initialization:
         step_frame: 2
+  post_processing:
+    b:
+      scheduler_decay_max_steps: ${dataset.n_samples_per_epoch}
+  strategy:
+    add:
+      max_n_gaussians: ${eval:'int(${kesai_budget.gaussians} * ${kesai_budget.scale})'}
+      start_iteration: ${eval:'${dataset.n_samples_per_epoch} * 2 // 3'}
+      end_iteration: ${add:${dataset.n_samples_per_epoch},5000}
+    relocate:
+      end_iteration: ${model.strategy.add.end_iteration}
 
 checkpoint:
   artifact:
