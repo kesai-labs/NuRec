@@ -29,7 +29,7 @@ case $1 in
   ncore-aux-data) cp "$AUX"/*.itar "$(KEY=--output-dir value "$@")" ;;
   main)
     d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/artifacts" "$d/val"
-    echo full > "$d/artifacts/last.usdz"; echo "test/psnr: 27.5" > "$d/val/metrics.yaml" ;;
+    echo full > "$d/artifacts/last.usdz"; echo "test/psnr: 27.5" > "$d/val/metrics.yaml"; eval "${AT_TRAIN:-true}" ;;
   export-parsed-config) touch "$(KEY=--output after "$@")" ;;
   compress-usdz) echo compact > "$(KEY=--output after "$@")" ;;
   render)
@@ -128,6 +128,25 @@ def test_a_result_that_cannot_be_moved_is_a_failure(run, tmp_path: Path) -> None
     result = run(at_preview=f"mkdir -p {out} && touch {out}/clip")  # a file in the way: mv fails, no other result
     assert result.returncode != 0
     assert "finished by another task" not in result.stdout
+
+
+SHARED_RAM = """
+import os, time
+pages = b"x" * (300 << 20)  # 300 MiB, written once: its children share these pages with it
+for _ in range(5):
+    if os.fork() == 0:
+        break  # a child does not fork again
+time.sleep(7)  # longer than the 5 s between two samples
+"""
+
+
+def test_ram_that_processes_share_is_counted_once(run, tmp_path: Path) -> None:
+    # the training's 32 loader processes share most of their memory with it: counted once per process, job 15487
+    # reported 174 GB of RAM in a job of 110 GB
+    (tmp_path / "shared_ram.py").write_text(SHARED_RAM)
+    assert run(AT_TRAIN=f"{sys.executable} {tmp_path / 'shared_ram.py'}").returncode == 0
+    train = json.loads((tmp_path / "out" / "clip" / "timing.json").read_text())["train"]
+    assert 300 <= train["peak_ram_mib"] < 600
 
 
 def test_gpu_memory_is_read_from_the_jobs_own_card(run, tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ moves only the finished result folder to CephFS:
 | `validation.yaml` | NuRec's validation against the recorded images: PSNR per camera and class. On frames kept out of the training with `HOLDOUT=N` (pilot); otherwise on every 30th frame, which the training has seen too |
 | `compression.json` | PSNR of 5 front-camera frames of the compact scene against the full scene: the compression's loss, not the scene's quality |
 | `preview.mp4` | the front camera over the whole clip, half resolution, from the compact scene |
-| `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s) |
+| `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s; RAM as PSS, which counts the pages that processes share once) |
 | `parsed.yaml` | the resolved training config |
 | `commits.json` | NuRec and py123d commits, image digests, label log (its folder names the autolabeler's recipe), clip, compression level, colour correction, hold-out |
 | `failed_stages.txt` | only if the compression check or the preview failed; the scene itself is complete |

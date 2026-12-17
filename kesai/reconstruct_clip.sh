@@ -58,12 +58,14 @@ mkdir -p "$W/result"
 exec > >(tee -a "$W/result/log.txt") 2>&1
 echo "== $(date -Is) $CLIP_ID: $LABEL_LOG from $START_S s for $DURATION_S s, $CONFIG, $THREADS threads, on $(hostname)"
 
-mem_mib() {  # RAM in use: MEM_PROBE, or the RSS of this script's process tree
+mem_mib() {  # RAM in use: MEM_PROBE, or the PSS of this script's process tree (RSS would count the pages that
+  # processes share once per process: the training's 32 loader processes made 174 GB of a 110 GB job)
   if [ -n "${MEM_PROBE:-}" ]; then
     bash -c "$MEM_PROBE"
   else
-    ps -eo pid=,ppid=,rss= | awk -v root=$$ '{p[$1]=$2; r[$1]=$3} END {
-      for (i in p) { j=i; while (j in p && j!=root && j>1) j=p[j]; if (j==root) s+=r[i] } print int(s/1024) }'
+    ps -eo pid=,ppid= | awk -v root=$$ '{p[$1]=$2} END {
+      for (i in p) { j=i; while (j in p && j!=root && j>1) j=p[j]; if (j==root) print "/proc/" i "/smaps_rollup" } }' |
+      xargs cat 2>/dev/null | awk '$1 == "Pss:" {s+=$2} END {print int(s/1024)}'
   fi
 }
 vram_mib() {  # GPU memory in use on the job's own card: nvidia-smi may list the whole node's
