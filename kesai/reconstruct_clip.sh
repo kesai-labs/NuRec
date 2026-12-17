@@ -3,7 +3,8 @@
 # One autolabelled KE:SAI clip, end to end: NCore export of its label log (py123d), NuRec aux data, training,
 # compact scene, a quick check, a preview. Everything happens in $WORK (the job's local disk). The result appears in
 # OUT_ROOT/CLIP_ID through one mv of a finished folder, so a failed or preempted job leaves nothing there, and a
-# finished clip is skipped at once.
+# finished clip is skipped at once. The export can run first, in a job of its own without a GPU (EXPORT_ONLY=1,
+# export_array.sbatch): it hands the NCore sequence over in EXPORT_ROOT/CLIP_ID, and the reconstruction copies it.
 #
 # Usage: reconstruct_clip.sh CLIP_ID LABEL_LOG START_S DURATION_S OUT_ROOT
 #   (one line of make_clip_list.py's list, then the output root)
@@ -21,7 +22,12 @@
 #   KEEP_FULL    1: keep the full scene too, as full.usdz (pilot)
 #   COLOR_CORRECTION  colour correction JSON for the export; used only for recordings before 14 Dec 2026 16:57
 #   TRAIN_OVERRIDES   extra Hydra overrides of the training, space-separated
-#   MEM_PROBE    command that prints the RAM in use in MiB (default: RSS of this script's process tree)
+#   MEM_PROBE    command that prints the RAM in use in MiB (default: PSS of this script's process tree)
+#   EXPORT_ROOT  exports handed over between the two jobs, one folder per clip (on CephFS). A clip found there, made
+#                by the same py123d commit with the same arguments, is copied, not exported, and its folder is removed
+#                once the scene is finished
+#   EXPORT_ONLY  1: export the clip to EXPORT_ROOT and stop
+#   KEEP_EXPORT  1: leave the clip's export in EXPORT_ROOT for the next variant of the scene (pilot)
 #   NUREC_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
 set -euo pipefail
 CLIP_ID=$1 LABEL_LOG=$2 START_S=$3 DURATION_S=$4 OUT_ROOT=$5
@@ -40,6 +46,29 @@ read -r -a NUREC <<<"$RUN_NUREC"
 read -r -a TOOLS <<<"$RUN_TOOLS"
 read -r -a EXPORT <<<"$RUN_EXPORT"
 read -r -a PY <<<"$RUN_PY"
+
+# the NCore sequence of the clip, with all boxes of the label log except parked two-wheelers
+COLOR=() COLOR_JSON=null COLOR_NOTE=""
+if [ -n "${COLOR_CORRECTION:-}" ]; then
+  if [[ "$(basename "$LABEL_LOG")" < "20261214_165700" ]]; then
+    COLOR=("config.color_correction=$COLOR_CORRECTION") COLOR_JSON="\"$COLOR_CORRECTION\""
+  else
+    COLOR_NOTE="no colour correction: recorded from 14 Dec 2026 16:57 on (the camera image may encode differently)"
+  fi
+fi
+list() { local IFS=,; echo "[$*]"; }
+SEQ_ID=${CLIP_ID%-*}  # kesai-<log>-<start in ms>: without the clip's length
+EXPORT_ARGS=(config.sequence_id="$SEQ_ID" config.start_s="$START_S" config.duration_s="$DURATION_S"
+  config.cameras="$(list "${CAMERAS[@]}")" config.lidars="$(list "${LIDARS[@]}")"
+  config.rolling_shutter_us=30559 "${COLOR[@]}")  # readout of our cameras
+# what a handed-over export was made from: an export of other labels or code is never used
+EXPORT_ID="py123d ${PY123D_COMMIT:-} log_dir=$LABEL_LOG ${EXPORT_ARGS[*]}"
+STAGED=${EXPORT_ROOT:+$EXPORT_ROOT/$CLIP_ID}
+staged() { [ -n "$STAGED" ] && [ "$(cat "$STAGED/export_id.txt" 2>/dev/null)" = "$EXPORT_ID" ]; }
+if [ "${EXPORT_ONLY:-0}" = 1 ] && staged; then
+  echo "$CLIP_ID: exported already ($STAGED)"
+  exit 0
+fi
 # the Gaussians start from every 2nd LiDAR sweep, over 90 s from fewer: NuRec puts all of these points on the GPU,
 # measured 0.6 GB per second of clip at every 2nd sweep, so 56 to 70 GB for 90 s
 STEP_FRAME=$(awk -v d="$DURATION_S" 'BEGIN { s = int(d / 45); if (s * 45 < d) s++; print (s > 2 ? s : 2) }')
@@ -52,10 +81,13 @@ if [ -n "${HOLDOUT:-}" ]; then
     "dataset.val_camera_frame_step=$HOLDOUT")
 fi
 W=$WORK/$CLIP_ID
-PARTIAL=$OUT_ROOT/.$CLIP_ID.partial.${SLURM_JOB_ID:-local}
-rm -rf "$W" "$PARTIAL"  # what this job left behind when it was preempted (a requeued job keeps its ID)
+JOB=${SLURM_JOB_ID:-local}
+# what this job left behind when it was preempted (a requeued job keeps its ID)
+rm -rf "$W" "$OUT_ROOT/.$CLIP_ID.partial.$JOB" \
+  ${EXPORT_ROOT:+"$EXPORT_ROOT/.$CLIP_ID.partial.$JOB" "$EXPORT_ROOT/.$CLIP_ID.deleting.$JOB"}
 mkdir -p "$W/result"
-exec > >(tee -a "$W/result/log.txt") 2>&1
+exec 3>&1 4>&2 > >(tee -a "$W/result/log.txt") 2>&1
+TEE=$!
 echo "== $(date -Is) $CLIP_ID: $LABEL_LOG from $START_S s for $DURATION_S s, $CONFIG, $THREADS threads, on $(hostname)"
 
 mem_mib() {  # RAM in use: MEM_PROBE, or the PSS of this script's process tree (RSS would count the pages that
@@ -68,14 +100,18 @@ mem_mib() {  # RAM in use: MEM_PROBE, or the PSS of this script's process tree (
       xargs cat 2>/dev/null | awk '$1 == "Pss:" {s+=$2} END {print int(s/1024)}'
   fi
 }
-vram_mib() {  # GPU memory in use on the job's own card: nvidia-smi may list the whole node's
+vram_mib() {  # GPU memory in use on the job's own card: nvidia-smi may list the whole node's. An export alone has none
+  if [ "${EXPORT_ONLY:-0}" = 1 ]; then
+    echo 0
+    return
+  fi
   nvidia-smi ${CUDA_VISIBLE_DEVICES:+-i "$CUDA_VISIBLE_DEVICES"} --query-gpu=memory.used \
     --format=csv,noheader,nounits | sort -n | tail -1
 }
 ( while true; do
     echo "$(date +%s) $(vram_mib) $(mem_mib)"
     sleep 5
-  done ) > "$W/samples.txt" 2>/dev/null &
+  done ) >> "$W/samples.txt" 2>/dev/null 3>&- 4>&- &  # appended: a handed-over export adds its own samples
 SAMPLER=$!
 trap 'kill $SAMPLER 2>/dev/null || true' EXIT
 
@@ -98,20 +134,59 @@ extra() {  # a stage whose failure costs only its own file, not the trained scen
   fi
 }
 
-# 1) NCore sequence of the clip, with all boxes of the label log except parked two-wheelers
-COLOR=() COLOR_JSON=null
-if [ -n "${COLOR_CORRECTION:-}" ]; then
-  if [[ "$(basename "$LABEL_LOG")" < "20261214_165700" ]]; then
-    COLOR=("config.color_correction=$COLOR_CORRECTION") COLOR_JSON="\"$COLOR_CORRECTION\""
-  else
-    echo "no colour correction: recorded from 14 Dec 2026 16:57 on (the camera image may encode differently)"
+# 1) NCore sequence of the clip
+publish() {  # publish FOLDER ROOT: FOLDER appears as ROOT/CLIP_ID in one step: copied next to it on the same file
+  # system, then renamed; a task that loses the race against another task on the same clip drops its copy
+  local partial=$2/.$CLIP_ID.partial.$JOB
+  mkdir -p "$2"
+  cp -r "$1" "$partial"
+  if ! mv -T "$partial" "$2/$CLIP_ID"; then
+    rm -rf "$partial"
+    [ -d "$2/$CLIP_ID" ] || exit 1
+    echo "$CLIP_ID: finished by another task meanwhile, this copy is dropped"
   fi
+}
+retire() {  # retire FOLDER: renamed first, then deleted, so that no half-deleted export looks like a whole one
+  local gone=$EXPORT_ROOT/.$CLIP_ID.deleting.$JOB
+  if mv -T "$1" "$gone" 2>/dev/null; then
+    rm -rf "$gone"
+  fi
+}
+FETCHED=0
+if [ "${EXPORT_ONLY:-0}" != 1 ] && staged; then
+  echo "== the export job's log ($STAGED):"
+  cat "$STAGED/log.txt"
+  cat "$STAGED/stages.txt" >>"$W/stages.txt"
+  cat "$STAGED/samples.txt" >>"$W/samples.txt"
+  stage fetch cp -r "$STAGED/ncore" "$W/ncore"
+  FETCHED=1
+else
+  if [ "${EXPORT_ONLY:-0}" != 1 ] && [ -n "$STAGED" ]; then
+    echo "== no export of this clip, these labels and this py123d in $EXPORT_ROOT: exporting here, with the GPU idle"
+  fi
+  if [ -n "$COLOR_NOTE" ]; then
+    echo "$COLOR_NOTE"
+  fi
+  stage export "${EXPORT[@]}" log_dir="$LABEL_LOG" output_dir="$W/ncore" "${EXPORT_ARGS[@]}"
 fi
-list() { local IFS=,; echo "[$*]"; }
-SEQ_ID=${CLIP_ID%-*}  # kesai-<log>-<start in ms>: without the clip's length
-stage export "${EXPORT[@]}" log_dir="$LABEL_LOG" output_dir="$W/ncore" config.sequence_id="$SEQ_ID" \
-  config.start_s="$START_S" config.duration_s="$DURATION_S" config.cameras="$(list "${CAMERAS[@]}")" \
-  config.lidars="$(list "${LIDARS[@]}")" config.rolling_shutter_us=30559 "${COLOR[@]}"  # readout of our cameras
+if [ "${EXPORT_ONLY:-0}" = 1 ]; then  # the export, with its timing and log, for the reconstruction on a GPU node
+  kill $SAMPLER 2>/dev/null || true
+  mkdir "$W/export"
+  mv "$W/ncore" "$W/stages.txt" "$W/samples.txt" "$W/export/"
+  echo "$EXPORT_ID" >"$W/export/export_id.txt"
+  echo "== $(date -Is) exported: $(du -sh "$W/export/ncore" | cut -f1)"
+  exec >&3 2>&4  # the log ends here: tee writes its last lines before the copy
+  wait "$TEE"
+  cp "$W/result/log.txt" "$W/export/"
+  if [ -d "$STAGED" ]; then
+    retire "$STAGED"  # an export of other labels or code
+  fi
+  publish "$W/export" "$EXPORT_ROOT"
+  if [ "${KEEP_WORK:-0}" != 1 ]; then
+    rm -rf "$W"
+  fi
+  exit 0
+fi
 SEQ_DIR=$W/ncore/$SEQ_ID
 SEQ_JSON=$SEQ_DIR/$SEQ_ID.json
 
@@ -183,14 +258,9 @@ EOF
 echo "== $(date -Is) done: $(du -sh "$W/result/scene.usdz" | cut -f1) scene; work folder $(du -sh "$W" | cut -f1)"
 cat "$W/result/timing.json"
 
-# results appear in one step: copy next to the target on the same file system, then rename; a task that loses the
-# race against another task on the same clip drops its copy
-mkdir -p "$OUT_ROOT"
-cp -r "$W/result" "$PARTIAL"
-if ! mv -T "$PARTIAL" "$OUT_ROOT/$CLIP_ID"; then
-  rm -rf "$PARTIAL"
-  [ -d "$OUT_ROOT/$CLIP_ID" ] || exit 1
-  echo "$CLIP_ID: finished by another task meanwhile, this copy is dropped"
+publish "$W/result" "$OUT_ROOT"
+if [ $FETCHED = 1 ] && [ "${KEEP_EXPORT:-0}" != 1 ]; then
+  retire "$STAGED"  # the scene is made: its export is not needed any more
 fi
 if [ "${KEEP_WORK:-0}" != 1 ]; then
   rm -rf "$W"

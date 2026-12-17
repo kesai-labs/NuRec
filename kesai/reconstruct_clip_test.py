@@ -25,7 +25,8 @@ value() { for a in "$@"; do [[ $a == "$KEY="* ]] && echo "${a#*=}" && return; do
 after() { while [ $# -gt 0 ]; do [ "$1" = "$KEY" ] && echo "$2" && return; shift; done; }
 case $1 in
   log_dir=*)
-    id=$(KEY=config.sequence_id value "$@"); d=$(KEY=output_dir value "$@")/$id; mkdir -p "$d"; touch "$d/$id.json" ;;
+    id=$(KEY=config.sequence_id value "$@"); d=$(KEY=output_dir value "$@")/$id; mkdir -p "$d"; touch "$d/$id.json"
+    eval "${AT_EXPORT:-true}" ;;
   ncore-aux-data) cp "$AUX"/*.itar "$(KEY=--output-dir value "$@")" ;;
   main)
     d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/artifacts" "$d/val"
@@ -244,3 +245,80 @@ def test_commits_json_says_how_the_scene_was_made(run, tmp_path: Path) -> None:
     assert run(LEVEL="5").returncode == 0
     made = json.loads((tmp_path / "out" / "clip" / "commits.json").read_text())
     assert (made["compression_level"], made["color_correction"], made["holdout"]) == (5, "/color.json", None)
+
+
+def test_an_export_alone_goes_to_export_root_and_nothing_else_runs(run, tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    result = run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports), KEEP_WORK="0", AT_EXPORT="sleep 1")  # >= 1 sample
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [c.split()[0] for c in (tmp_path / "calls.txt").read_text().splitlines()] == [
+        "log_dir=/logs/20260716_143503_01"
+    ]
+    assert sorted(p.name for p in exports.iterdir()) == ["clip"]  # no copy of it left half-way
+    staged = exports / "clip"
+    assert (staged / "ncore" / "clip" / "clip.json").exists()
+    assert [line.split()[0] for line in (staged / "stages.txt").read_text().splitlines()] == ["export"]
+    assert {line.split()[1] for line in (staged / "samples.txt").read_text().splitlines()} == {"0"}  # no GPU of its own
+    assert "exported: " in (staged / "log.txt").read_text()
+    assert not (tmp_path / "out").exists() and not (tmp_path / "work" / "clip").exists()
+    again = run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports))
+    assert again.returncode == 0 and "exported already" in again.stdout
+    assert len((tmp_path / "calls.txt").read_text().splitlines()) == 1
+
+
+def test_a_staged_export_is_copied_not_exported_again_and_removed_with_the_scene(run, tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    assert run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports)).returncode == 0
+    result = run(EXPORT_ROOT=str(exports))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(_calls(tmp_path, "log_dir=")) == 1  # the export job's only
+    (train,) = _calls(tmp_path, "main")
+    assert f"dataset.path={tmp_path}/work/clip/ncore/clip/clip.json " in train  # its own copy on the node's disk
+    out = tmp_path / "out" / "clip"
+    assert list(json.loads((out / "timing.json").read_text()))[:3] == ["export", "fetch", "aux"]
+    assert "exported: " in (out / "log.txt").read_text()  # the export job's log comes first
+    assert not (exports / "clip").exists()
+
+
+def test_keep_export_leaves_the_staged_export_for_the_next_variant(run, tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    assert run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports)).returncode == 0
+    assert run(EXPORT_ROOT=str(exports), KEEP_EXPORT="1").returncode == 0
+    assert (exports / "clip" / "ncore" / "clip" / "clip.json").exists()
+
+
+def test_a_failed_reconstruction_keeps_the_staged_export(run, tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    assert run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports)).returncode == 0
+    assert run(EXPORT_ROOT=str(exports), AT_TRAIN="exit 1").returncode != 0
+    assert (exports / "clip" / "ncore" / "clip" / "clip.json").exists()
+
+
+def test_an_export_of_other_code_is_exported_again_and_replaces_the_old_one(run, tmp_path: Path) -> None:
+    # e.g. a clip that failed on an exporter bug, sent again after the fix: its old export still waits
+    exports = tmp_path / "exports"
+    assert run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports), PY123D_COMMIT="old").returncode == 0
+    again = run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports), PY123D_COMMIT="new")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert len(_calls(tmp_path, "log_dir=")) == 2
+    assert (exports / "clip" / "export_id.txt").read_text().startswith("py123d new ")
+    assert [p.name for p in exports.iterdir()] == ["clip"]
+    assert run(EXPORT_ROOT=str(exports), PY123D_COMMIT="new").returncode == 0
+    assert len(_calls(tmp_path, "log_dir=")) == 2  # the new one is used
+
+
+def test_the_reconstruction_never_trains_on_an_export_of_other_labels(run, tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    assert run(EXPORT_ONLY="1", EXPORT_ROOT=str(exports), log="20260716_143503_02").returncode == 0
+    result = run(EXPORT_ROOT=str(exports))
+    assert result.returncode == 0, result.stdout + result.stderr
+    (_, own) = _calls(tmp_path, "log_dir=")
+    assert own.startswith("log_dir=/logs/20260716_143503_01 ")
+    assert "exporting here" in result.stdout
+    assert (exports / "clip").exists()  # not its own: left for the task it belongs to
+
+
+def test_a_reconstruction_that_finds_no_export_says_it_exports_itself(run, tmp_path: Path) -> None:
+    result = run(EXPORT_ROOT=str(tmp_path / "exports"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "exporting here" in result.stdout and len(_calls(tmp_path, "log_dir=")) == 1

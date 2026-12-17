@@ -10,7 +10,7 @@ moves only the finished result folder to CephFS:
 | `validation.yaml` | NuRec's validation against the recorded images: PSNR per camera and class. On frames kept out of the training with `HOLDOUT=N` (pilot); otherwise on every 30th frame, which the training has seen too |
 | `compression.json` | PSNR of 5 front-camera frames of the compact scene against the full scene: the compression's loss, not the scene's quality |
 | `preview.mp4` | the front camera over the whole clip, half resolution, from the compact scene |
-| `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s; RAM as PSS, which counts the pages that processes share once) |
+| `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s; RAM as PSS, which counts the pages that processes share once). `export` is the export job's, `fetch` the copy of its result to the GPU node |
 | `parsed.yaml` | the resolved training config |
 | `commits.json` | NuRec and py123d commits, image digests, label log (its folder names the autolabeler's recipe), clip, compression level, colour correction, hold-out |
 | `failed_stages.txt` | only if the compression check or the preview failed; the scene itself is complete |
@@ -20,7 +20,12 @@ The labels are 123D logs from the autolabeler, written without the tracks it is 
 --confident-only`). The stages (`reconstruct_clip.sh`): NCore export of the label log (`py123d-export-ncore`, which leaves
 out parked two-wheelers: NuRec treats every two-wheeler as moving), aux data with all CPU threads (`--parallel-mode`), training with
 `configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps, at most 2M Gaussians; `_60k` for November's budget), compact
-scene, quick check, preview.
+scene, quick check, preview. The export needs no GPU, so it runs first, as an array of its own that asks for no GPU
+(`export_array.sbatch`, 8 CPUs and 16 GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT` until its reconstruction task
+copies it to its node; it is removed there once the scene is finished (`KEEP_EXPORT=1` keeps it for the next variant). An
+export made from other labels or another py123d commit is never used: it is exported again.
+The export's log ends with its size (`exported: ...`). Without a waiting export the reconstruction exports the clip itself.
+NuRec's six starts per clip share one Apptainer instance.
 
 Paths in angle brackets are yours to fill in.
 
@@ -113,11 +118,12 @@ Then one task alone, as the first real test of the images and of the memory of 4
 
 ```bash
 export CLIPS=<ceph>/kesai-nurec/pilot.tsv OUT_ROOT=<ceph>/kesai-nurec/pilot_30k SIF_DIR=<ceph>/kesai-nurec/sif \
-  PY123D=<ceph>/kesai-nurec/py123d KEEP_FULL=1 HOLDOUT=10
+  PY123D=<ceph>/kesai-nurec/py123d EXPORT_ROOT=<ceph>/kesai-nurec/exports KEEP_FULL=1 HOLDOUT=10 KEEP_EXPORT=1
 export TRAIN_OVERRIDES="dataset.n_val_image_resolution.subsample=1"   # validate on full-resolution images
 DRY_RUN=1 SLURM_ARRAY_TASK_ID=0 SLURM_JOB_ID=0 SLURM_CPUS_PER_TASK=60 bash kesai/reconstruct_array.sbatch  # check
-sbatch --array=0 kesai/reconstruct_array.sbatch
-sacct --name=kesai-nurec -S today --format=JobID%20,State,Elapsed,MaxRSS   # once it has ended
+EXPORTS=$(sbatch --parsable --array=0 kesai/export_array.sbatch)
+sbatch --array=0 --dependency=aftercorr:$EXPORTS --kill-on-invalid-dep=yes kesai/reconstruct_array.sbatch
+sacct --name=kesai-export,kesai-nurec -S today --format=JobID%20,JobName,State,Elapsed,MaxRSS   # once it has ended
 ```
 
 If it finished, the rest, the same clips with November's budget (60k steps, 3M Gaussians), and that budget with
@@ -126,14 +132,17 @@ images at half resolution. November's best scenes used both, but neither was mea
 
 ```bash
 LAST=$(($(wc -l < $CLIPS) - 1))
-sbatch --array=1-$LAST kesai/reconstruct_array.sbatch
+EXPORTS=$(sbatch --parsable --array=0-$LAST kesai/export_array.sbatch)   # task 0: finished already, exits at once
+AFTER="--dependency=aftercorr:$EXPORTS --kill-on-invalid-dep=yes"
+sbatch --array=1-$LAST $AFTER kesai/reconstruct_array.sbatch
 export CONFIG=apps/kesai/car2sim_8cam_5lidar_60k OUT_ROOT=<ceph>/kesai-nurec/pilot_60k
-sbatch --array=0-$LAST kesai/reconstruct_array.sbatch
+sbatch --array=0-$LAST $AFTER kesai/reconstruct_array.sbatch
 C=dataset.samplers.batch_sampler.camera_pixel_sampler
 export OUT_ROOT=<ceph>/kesai-nurec/pilot_60k_fullres TRAIN_OVERRIDES="$TRAIN_OVERRIDES $C.crop_type=random_crop \
 $C.crop_ratio=0.5 $C.resolution.subsample=1 model.renderer.max_camera_tensor_cache_entries=262144"
-sbatch --array=0-$LAST kesai/reconstruct_array.sbatch
-unset CONFIG HOLDOUT KEEP_FULL TRAIN_OVERRIDES   # before the full run
+sbatch --array=0-$LAST $AFTER kesai/reconstruct_array.sbatch
+unset CONFIG HOLDOUT KEEP_FULL KEEP_EXPORT TRAIN_OVERRIDES   # before the full run
+rm -rf <ceph>/kesai-nurec/exports   # once all three have finished
 ```
 
 `HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the three, and the clip
@@ -148,25 +157,35 @@ add `COLOR_CORRECTION=<ceph>/kesai-nurec/kesai_color_corrections.json`. A file w
 ## Progress and failures
 
 ```bash
-squeue -u $USER -n kesai-nurec                    # running and waiting tasks
+squeue -u $USER -n kesai-export,kesai-nurec        # running and waiting tasks
 ls <ceph>/kesai-nurec/scenes | wc -l              # finished clips
-sacct -n -X --name=kesai-nurec -S today --format=JobID%20,State,ExitCode,Elapsed | grep -v COMPLETED
-tail -50 logs/kesai-nurec_<job>_<task>.out         # the log of one task
+sacct -n -X --name=kesai-export,kesai-nurec -S today --format=JobID%20,JobName,State,ExitCode,Elapsed | grep -v COMPLETED
+tail -50 logs/kesai-nurec_<job>_<task>.out         # the log of one task (kesai-export_... for its export)
 ```
 
 The scenes render cameras, not LiDAR: NuRec needs a sweep that keeps the rays without a return to render a LiDAR of its
 own, and our logs have none.
 
-A failed task leaves nothing in `OUT_ROOT`. Once no task of the array runs any more, submit the same array again: it redoes
-exactly the missing clips, since finished ones exit at once. Earlier, it would start the running clips a second time.
+A failed task leaves nothing in `OUT_ROOT`; a failed export cancels its reconstruction task. Once no task of the arrays
+runs any more, submit the same two arrays again: they redo exactly the missing clips, since finished ones exit at once
+and exported ones are not exported again. Earlier, they would start the running clips a second time.
 
 ```bash
 ls <ceph>/kesai-nurec/scenes/*/failed_stages.txt     # scenes without their compression check or preview
-rm -rf <ceph>/kesai-nurec/scenes/.*.partial.*        # copies of cancelled tasks; only while no task runs
+rm -rf <ceph>/kesai-nurec/scenes/.*.partial.* <ceph>/kesai-nurec/exports/.*.partial.*  # copies of cancelled tasks;
+                                                     # only while no task runs
+ls <ceph>/kesai-nurec/exports                         # exports not removed yet: scene not finished, or its task
+                                                     # cancelled right after finishing it
 ```
 
 ## Full run
 
-With `CLIPS=<ceph>/kesai-nurec/clips.tsv` and `OUT_ROOT=<ceph>/kesai-nurec/scenes`, in batches of about 200 lines as the
-labels arrive, e.g. `sbatch --array=0-199 kesai/reconstruct_array.sbatch`. A new batch of recordings gets its own clip list
-(`clips_<n>.tsv`) and the same `OUT_ROOT`.
+With `CLIPS=<ceph>/kesai-nurec/clips.tsv`, `OUT_ROOT=<ceph>/kesai-nurec/scenes` and
+`EXPORT_ROOT=<ceph>/kesai-nurec/exports`, in batches of about 200 lines as the labels arrive:
+
+```bash
+EXPORTS=$(sbatch --parsable --array=0-199 kesai/export_array.sbatch)
+sbatch --array=0-199 --dependency=aftercorr:$EXPORTS --kill-on-invalid-dep=yes kesai/reconstruct_array.sbatch
+```
+
+A new batch of recordings gets its own clip list (`clips_<n>.tsv`) and the same `OUT_ROOT` and `EXPORT_ROOT`.

@@ -23,6 +23,9 @@ def run(tmp_path: Path):
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "squeue").write_text('#!/bin/sh\n[ -z "$SQUEUE_FAILS" ] || exit 1\nprintf "7\\n8\\n"\n')
     (tmp_path / "bin" / "squeue").chmod(0o755)
+    (tmp_path / "bin" / "apptainer").write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/apptainer.txt\n')
+    (tmp_path / "bin" / "apptainer").chmod(0o755)
+    (tmp_path / "submit" / "kesai" / "reconstruct_array.sbatch").symlink_to(SCRIPT)
     (tmp_path / "node").mkdir()
     weights = tmp_path / "sif" / "torch" / "hub" / "checkpoints" / "alexnet-owt-7be5be79.pth"
     weights.parent.mkdir(parents=True)
@@ -32,7 +35,7 @@ def run(tmp_path: Path):
     (tmp_path / "sif" / "nurec-commit.txt").write_text("1234\n")
     (tmp_path / "clips.tsv").write_text("clipA\t/labels/logA\t0.000\t30.000\n")
 
-    def _run(**extra: str) -> subprocess.CompletedProcess:
+    def _run(script: Path = SCRIPT, **extra: str) -> subprocess.CompletedProcess:
         env = {
             "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
             "USER": os.environ.get("USER", "user"),
@@ -47,7 +50,7 @@ def run(tmp_path: Path):
             "PY123D": str(REPO),
             **extra,
         }
-        return subprocess.run(["bash", SCRIPT], env=env, capture_output=True, text=True)
+        return subprocess.run(["bash", script], env=env, capture_output=True, text=True)
 
     return _run
 
@@ -105,3 +108,34 @@ def test_a_missing_commit_stops_the_task(run, tmp_path: Path) -> None:
     (tmp_path / "sif" / "nurec-commit.txt").unlink()
     assert run().returncode != 0
     assert not (tmp_path / "args.txt").exists()
+
+
+def _env(tmp_path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in (tmp_path / "env.txt").read_text().splitlines() if "=" in line)
+
+
+@pytest.mark.parametrize("clip_fails", [False, True])
+def test_nurec_runs_in_one_container_for_the_whole_job(run, tmp_path: Path, clip_fails: bool) -> None:
+    # every new mount of the image starts with an empty file cache: about 4 s per NuRec start on the cluster
+    if clip_fails:
+        clip = tmp_path / "submit" / "kesai" / "reconstruct_clip.sh"
+        clip.write_text(clip.read_text() + "exit 1\n")
+    assert (run().returncode != 0) == clip_fails
+    instance = "kesai-nurec-7-0"
+    assert _env(tmp_path)["RUN_NUREC"] == f"apptainer run --pwd /app/run.runfiles/_main instance://{instance}"
+    calls = (tmp_path / "apptainer.txt").read_text().splitlines()
+    work, torch = f"{tmp_path}/node/kesai-nurec-7", f"{tmp_path}/sif/torch"
+    assert f"instance start --nv --bind {work} --bind {torch} {tmp_path}/sif/nurec-run.sif {instance}" in calls
+    assert calls[-1] == f"instance stop {instance}"  # also after a failure
+
+
+def test_the_export_array_exports_only_and_starts_no_container(run, tmp_path: Path) -> None:
+    exports = SCRIPT.parent / "export_array.sbatch"
+    assert run(script=exports).returncode != 0  # without EXPORT_ROOT the reconstructions would not find the exports
+    result = run(script=exports, EXPORT_ROOT=str(tmp_path / "exports"))
+    assert result.returncode == 0, result.stderr
+    assert _env(tmp_path)["EXPORT_ONLY"] == "1"
+    assert (tmp_path / "args.txt").read_text() == f"clipA /labels/logA 0.000 30.000 {tmp_path}/out\n"
+    assert not (tmp_path / "apptainer.txt").exists()
+    header = [line for line in exports.read_text().splitlines() if line.startswith("#SBATCH")]
+    assert "#SBATCH --requeue" in header and not [line for line in header if "--gres" in line]
