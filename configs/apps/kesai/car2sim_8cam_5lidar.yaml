@@ -1,7 +1,8 @@
 # @package _global_
 # KE:SAI car: 8 wide f-theta cameras, the RoboSense top LiDAR and 4 MEMS LiDARs, on NuRec 26.11's H10
 # model-free LiDAR recipe with trajectory initialisation (30,000 steps, MCMC with at most 2,000,000
-# Gaussians, per 30 s of clip). Input: an NCore sequence written by `labeler nurec-export` (autolabeler, py123d NCore exporter).
+# Gaussians, per 30 s of clip). Input: an NCore sequence written by `labeler nurec-export` (autolabeler, py123d NCore
+# exporter).
 #
 # Where the values come from:
 # - cameras: the wide cameras only; the tele cameras scored worst in the November runs (21.6-23.9 dB,
@@ -24,7 +25,11 @@
 #   least 1), so a long clip gets the steps and Gaussians of its 30 s pieces. With the budget of 30 s, a 120 s clip saw
 #   each training image 3.5 times instead of 14 and blurred (job 15532). The schedules tied to the step count follow
 #   dataset.n_samples_per_epoch by themselves in 26.11, except PPISP's decay and MCMC's growth and relocation, set below
-#   as November's make_preset.py stretched them: growth from 2/3 of the run until 5,000 steps past its end.
+#   as November's make_preset.py stretched them: growth from 2/3 of the run until 5,000 steps past its end. The starting
+#   counts of the background and the road scale too: MCMC grows the background only from 2/3 of the run and never the
+#   road, so until then they are all the scene has, spread over the whole drive. So does the vehicles' warm-up (Fourier
+#   features frozen for the first 10,000 steps), so that each vehicle gets the warm-up it gets in 30 s. Harmonizer
+#   training is off in this recipe, so its steps stay.
 # - the artifact stays uncompressed: kesai/reconstruct_clip.sh compresses it as a stage of its own, so the
 #   loss of the compact scene can be measured against the full one.
 
@@ -74,13 +79,20 @@ kesai_budget:  # per 30 s of clip; NuRec's schema ignores this key, the values b
   scale: 1
 
 model:
-  layers:
+  layers:  # the starting counts are H10's, per 30 s of clip
     background:
       initialization:
         step_frame: 2
+        num_point_cloud_points: ${eval:'int(850000 * ${kesai_budget.scale})'}
+        num_near_points: ${eval:'int(100000 * ${kesai_budget.scale})'}
+        num_far_points: ${eval:'int(100000 * ${kesai_budget.scale})'}
     road:
       initialization:
         step_frame: 2
+        num_point_cloud_points: ${eval:'int(400000 * ${kesai_budget.scale})'}
+        num_random_points: ${eval:'int(100000 * ${kesai_budget.scale})'}
+    dynamic_rigids:
+      fourier_freeze_until_step: ${eval:'int(10000 * ${kesai_budget.scale})'}
   post_processing:
     b:
       scheduler_decay_max_steps: ${dataset.n_samples_per_epoch}

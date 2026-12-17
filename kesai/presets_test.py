@@ -24,7 +24,10 @@ def test_no_lidar_firing_patterns() -> None:
 def test_the_gaussians_start_from_every_second_sweep() -> None:
     # all sweeps of 5 LiDARs over 30 s are 354 million points on the GPU at once: out of memory at 32 GB
     layers = PRESET["model"]["layers"]
-    assert {name: layers[name]["initialization"]["step_frame"] for name in layers} == {"background": 2, "road": 2}
+    assert {name: layers[name]["initialization"]["step_frame"] for name in ("background", "road")} == {
+        "background": 2,
+        "road": 2,
+    }
 
 
 def _compose(preset: str, *overrides: str):
@@ -49,3 +52,14 @@ def test_a_clip_gets_the_steps_and_gaussians_of_its_30_second_pieces(
     add = cfg.model.strategy.add  # MCMC grows from 2/3 of the run until 5,000 steps past its end
     assert (add.max_n_gaussians, add.start_iteration, add.end_iteration) == (gaussians * scale, n * 2 // 3, n + 5000)
     assert cfg.model.strategy.relocate.end_iteration == n + 5000
+    # MCMC grows the background only from 2/3 of the run and never the road: until then the starting counts are all
+    # there is, spread over the whole drive (H10's counts per 30 s)
+    layers = cfg.model.layers
+    background, road = layers.background.initialization, layers.road.initialization
+    assert (background.num_point_cloud_points, background.num_near_points, background.num_far_points) == (
+        850_000 * scale,
+        100_000 * scale,
+        100_000 * scale,
+    )
+    assert (road.num_point_cloud_points, road.num_random_points) == (400_000 * scale, 100_000 * scale)
+    assert layers.dynamic_rigids.fourier_freeze_until_step == 10000 * scale  # each vehicle's warm-up, as in 30 s
