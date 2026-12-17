@@ -20,13 +20,14 @@ The labels are 123D logs from the autolabeler, written without the tracks it is 
 --confident-only`). The stages (`reconstruct_clip.sh`): NCore export of the label log (`py123d-export-ncore`, which
 leaves out parked two-wheelers: NuRec treats every two-wheeler as moving), aux data with all CPU threads
 (`--parallel-mode`), training with `configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps and at most 2M Gaussians per
-30 s of clip, so a 120 s clip gets 120k and 8M; `_60k` for November's budget), compact scene, quick check, preview. The
-export needs no GPU, so it runs first, as an array of its own that asks for no GPU (`export_array.sbatch`, 8 CPUs and 16
-GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT` until its reconstruction task copies it to
-its node; it is removed there once the scene is finished (`KEEP_EXPORT=1` keeps it for the next variant). An export made
-from other labels or another py123d commit is never used: it is exported again. The export's log ends with its size
-(`exported: ...`). Without a waiting export the reconstruction exports the clip itself. NuRec's six starts per clip
-share one Apptainer instance.
+30 s of clip, so a 120 s clip gets 120k and 8M; `_60k` for November's budget; clips over 60 s need a run image built
+after 50f171e, whose road start no longer compares every road point with every ego pose at once: 214 GiB for 120 s),
+compact scene, quick check, preview. The export needs no GPU, so it runs first, as an array of its own that asks for no
+GPU (`export_array.sbatch`, 8 CPUs and 16 GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT`
+until its reconstruction task copies it to its node; it is removed there once the scene is finished (`KEEP_EXPORT=1`
+keeps it for the next variant). An export made from other labels or another py123d commit is never used: it is exported
+again. The export's log ends with its size (`exported: ...`). Without a waiting export the reconstruction exports the
+clip itself. NuRec's six starts per clip share one Apptainer instance.
 
 Paths in angle brackets are yours to fill in.
 
@@ -153,9 +154,9 @@ Oncoming traffic (experiment, off in the presets): `dataset.oncoming_tracks` lea
 another carriageway out of the scene, and their pixels and LiDAR points out of the training and the validation. A track
 counts when, over its poses, it heads at least `min_heading_deg` away from us and keeps at least `min_lateral_offset_m`
 to our side (median of each). On the 120 s highway clip 135 and 6 m take the 81 tracks of the other carriageway
-(12.9-24.5 m to our left) and none of ours (at most 8.6 m); oncoming cars in the next lane of a town street (3-4 m) stay.
-Its pixels leave the score, so the baseline is the same training with `score_only: true`, which leaves out only the
-same pixels of the held-out frames. The option needs a run image built after 2bd0316 (in a `SIF_DIR` of its own, the
+(12.9-24.5 m to our left) and none of ours (at most 8.6 m); oncoming cars in the next lane of a town street (3-4 m)
+stay. Its pixels leave the score, so the baseline is the same training with `score_only: true`, which leaves out only
+the same pixels of the held-out frames. The option needs a run image built after 50f171e (in a `SIF_DIR` of its own, the
 tools image can stay):
 
 ```bash

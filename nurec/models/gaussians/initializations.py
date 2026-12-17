@@ -488,6 +488,22 @@ def _initialization_camera_frusta(summary: DataSourceSummary, far: float, device
     return out
 
 
+NEAREST_POSE_BLOCK_PAIRS = 1 << 26  # point-pose pairs per block of nearest_pose_indices: about 1 GiB
+
+
+def nearest_pose_indices(points: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """Index of the nearest of the pose positions [M, 3] for each point [N, 3], in blocks of points of at most
+    NEAREST_POSE_BLOCK_PAIRS pairs: all pairs at once take N * M * 12 bytes for the differences alone, 214 GiB for
+    1.6M points and the 12,000 poses of 120 s"""
+    nearest = torch.empty(len(points), dtype=torch.long, device=points.device)
+    block = max(1, NEAREST_POSE_BLOCK_PAIRS // max(1, len(positions)))
+    for first in range(0, len(points), block):
+        nearest[first : first + block] = (
+            (points[first : first + block, None, :] - positions).norm(dim=-1).argmin(dim=-1)
+        )
+    return nearest
+
+
 def _points_in_any_frustum(points: torch.Tensor, frusta) -> torch.Tensor:
     """Union frustum membership in bounded batches, preserving plane arithmetic."""
     visible = torch.zeros(len(points), dtype=torch.bool, device=points.device)
@@ -674,7 +690,7 @@ class RoadInitializationMixin(BaseInitialization):
                 - projected_points: Projected world-space positions. Shape ``[N, 3]``.
                 - nearest_ego_indices: Index of the nearest ego pose per point. Shape ``[N]``.
         """
-        nearest_ego_indices = (points[..., None, :] - ego_positions).norm(dim=-1).argmin(dim=-1)
+        nearest_ego_indices = nearest_pose_indices(points, ego_positions)
         ego_c2nurec_per_point = ego_c2nurec[nearest_ego_indices]
         ego_nurec2c_per_point = se3_matrix_inverse(ego_c2nurec_per_point)
 
@@ -713,7 +729,7 @@ class RoadInitializationMixin(BaseInitialization):
         if self.config.project_to_z_offset:
             positions, pc_nearest_ego_indices = self._project_to_ego_z_plane(positions, ego_c2nurec, ego_positions)
         else:
-            pc_nearest_ego_indices = (positions[..., None, :] - ego_positions).norm(dim=-1).argmin(dim=-1)
+            pc_nearest_ego_indices = nearest_pose_indices(positions, ego_positions)
 
         if point_cloud.camera_footprint_scale is not None:
             pc_scale = unpack_optional(point_cloud.camera_footprint_scale).to(self.device).unsqueeze(-1).clamp_min(

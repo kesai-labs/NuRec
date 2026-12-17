@@ -2557,5 +2557,40 @@ def test_unplanned_layer_is_built_by_the_caller(monkeypatch):
         assert built is not resources.prepared_initializers["road"].initializer
 
 
+def test_the_nearest_ego_pose_is_found_in_blocks_of_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    # all pairs at once needed 214 GiB for 1.6M road points and the 12,000 ego poses of a 120 s clip (kesai job 15555)
+    generator = torch.Generator().manual_seed(0)
+    points = torch.rand(1001, 3, generator=generator) * 100
+    targets = torch.rand(30, 3, generator=generator) * 100
+    monkeypatch.setattr(initializations_module, "NEAREST_POSE_BLOCK_PAIRS", 300)  # blocks of 10 points
+
+    nearest = initializations_module.nearest_pose_indices(points, targets)
+
+    assert torch.equal(nearest, (points[..., None, :] - targets).norm(dim=-1).argmin(dim=-1))
+
+
+def test_the_road_is_projected_onto_the_nearest_ego_pose_found_in_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    generator = torch.Generator().manual_seed(1)
+    points = torch.rand(50, 3, generator=generator) * 100
+    ego_c2nurec = torch.eye(4).repeat(5, 1, 1)
+    ego_c2nurec[:, :3, 3] = torch.rand(5, 3, generator=generator) * 100
+    blocked: list[int] = []
+    nearest_pose_indices = initializations_module.nearest_pose_indices
+
+    def spy(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        blocked.append(len(p))
+        return nearest_pose_indices(p, t)
+
+    monkeypatch.setattr(initializations_module, "nearest_pose_indices", spy)
+    road = cast(LidarRigTrajRoadInitialization, types.SimpleNamespace(config={"z_offset": 0.0}))
+
+    projected, nearest = LidarRigTrajRoadInitialization._project_to_ego_z_plane(
+        road, points, ego_c2nurec, ego_c2nurec[:, :3, 3]
+    )
+
+    assert blocked == [50]
+    assert torch.equal(projected[:, 2], ego_c2nurec[nearest, 2, 3])
+
+
 if __name__ == "__main__":
     unittest.main()
