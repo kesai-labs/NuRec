@@ -96,6 +96,11 @@ def test_py123d_s_own_environment_exports(run, tmp_path: Path) -> None:
     assert env["RUN_PY"] == f"{REPO}/.venv/bin/python"
 
 
+def test_the_shells_python_packages_stay_out_of_the_job(run, tmp_path: Path) -> None:
+    assert run(PYTHONPATH="/home/me/another_py123d/src").returncode == 0
+    assert "PYTHONPATH" not in (tmp_path / "env.txt").read_text()
+
+
 def test_a_missing_commit_stops_the_task(run, tmp_path: Path) -> None:
     (tmp_path / "sif" / "nurec-commit.txt").unlink()
     assert run().returncode != 0

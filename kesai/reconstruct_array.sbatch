@@ -49,6 +49,7 @@ export THREADS=${THREADS:-$((SLURM_CPUS_PER_TASK < 40 ? SLURM_CPUS_PER_TASK : 40
 # --pwd: NuRec's configs open their sensor tables relative to this folder
 export RUN_NUREC="apptainer run --nv --pwd /app/run.runfiles/_main --bind $WORK --bind $TORCH_HOME $SIF_DIR/nurec-run.sif"
 export RUN_TOOLS="apptainer run --nv --bind $WORK $SIF_DIR/nurec-tools.sif"
+unset PYTHONPATH  # from the submitting shell; it comes before py123d's environment, and before the images' packages
 export RUN_EXPORT="$PY123D/.venv/bin/py123d-export-ncore"
 export RUN_PY="$PY123D/.venv/bin/python"
 # assigned before they are exported: a missing file or checkout stops the task here
