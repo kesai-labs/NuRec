@@ -2216,6 +2216,9 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         self.valid_pixels_traffic_light_params = config.valid_pixels_traffic_light_params
         self.valid_pixels_frame_mask_params = config.valid_pixels_frame_mask_params
         self.valid_points_cuboid_track_params = config.valid_lidarpoints_cuboid_track_params
+        self.oncoming_tracks_params = config.oncoming_tracks
+        self.val_camera_frame_start = config.val_camera_frame_start
+        self.val_camera_frame_step = config.val_camera_frame_step
 
         # V3 sequence loader parameters
         self.cuboid_loading_max_workers: Optional[int] = config.cuboid_loading_max_workers
@@ -2478,6 +2481,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         self.cuboidtracks_all: CuboidTracks | None = None
         self.cuboidtracks_dynamic: CuboidTracks | None = None
+        self.cuboidtracks_oncoming: CuboidTracks | None = None
         self.cuboids_df: pd.DataFrame | None = None
         self.track_split_metadata: TrackSplitMetadata | None = None
 
@@ -2924,6 +2928,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                 raise ValueError(
                     f"{self.__class__.__name__}: unsupported valid measurements method {self.valid_measurements_method}"
                 )
+        if self.oncoming_tracks_params is not None:
+            self._mask_oncoming_tracks()
 
         # Compute scene extent from point-clouds, if available, otherwise fall back to trajectory-inferred extent
         extent = torch.tensor(0.0, dtype=torch.float32)
@@ -2985,6 +2991,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                 tqdm_disabled=self.tqdm_disabled,
                 cuboidtracks_visible_intervals=cuboidtracks_visible_intervals,
             )
+            if self.oncoming_tracks_params is not None:  # before the split, which can return early
+                self._separate_oncoming_tracks()
             self.track_split_metadata = None
 
             visible_track_split_config = self.cuboid_tracks_params.visible_track_split
@@ -3051,6 +3059,132 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                     self.cuboidtracks_all,
                     dynamic_track_mask,
                 )
+
+    def _separate_oncoming_tracks(self) -> None:
+        """Puts the dynamic tracks driving against the rig on another carriageway (dataset.oncoming_tracks) into
+        cuboidtracks_oncoming and, unless score_only, takes them out of cuboidtracks_all and cuboidtracks_dynamic: no
+        layer models them, and the scene leaves them out"""
+        params = unpack_optional(self.oncoming_tracks_params)
+        cuboidtracks_all = unpack_optional(self.cuboidtracks_all)
+        rig_world_edge = unpack_optional(unpack_optional(self.sequence_loader).pose_graph.get_edge("rig", "world"))
+        oncoming = CuboidTracks.Ops.mask_by_oncoming(
+            cuboidtracks_all,
+            rig_world_edge.T_source_target,
+            unpack_optional(rig_world_edge.timestamps_us),
+            params.min_heading_deg,
+            params.min_lateral_offset_m,
+        )
+        oncoming_mask = torch.from_numpy(oncoming).to(cuboidtracks_all.device) & cuboidtracks_all.get_mask_flags_all(
+            TrackFlags.DYNAMIC
+        )
+        self.cuboidtracks_oncoming = CuboidTracks.Ops.subset_from_mask(cuboidtracks_all, oncoming_mask)
+        logger.info(
+            f"{self.__class__.__name__}: {self.cuboidtracks_oncoming.n_tracks} of {cuboidtracks_all.n_tracks} tracks "
+            f"oncoming, {'kept but not scored' if params.score_only else 'left out'}: "
+            f"{self.cuboidtracks_oncoming.tracks_id}"
+        )
+        if not params.score_only:
+            self.cuboidtracks_all = CuboidTracks.Ops.subset_from_mask(cuboidtracks_all, ~oncoming_mask)
+            self.cuboidtracks_dynamic = CuboidTracks.Ops.subset_from_mask(
+                self.cuboidtracks_all, self.cuboidtracks_all.get_mask_flags_all(TrackFlags.DYNAMIC)
+            )
+
+    def _mask_oncoming_tracks(self) -> None:
+        """Leaves the pixels and lidar points of the oncoming tracks (dataset.oncoming_tracks) out of the training and
+        the validation; with score_only, only their pixels on the validation frames"""
+        self._compute_cuboid_tracks()
+        params = unpack_optional(self.oncoming_tracks_params)
+        cuboidtracks_oncoming = unpack_optional(self.cuboidtracks_oncoming)
+        if cuboidtracks_oncoming.n_tracks == 0:
+            return
+
+        camera_frame_ranges = self.camera_frame_ranges
+        if params.score_only:
+            val_step = unpack_optional(
+                self.val_camera_frame_step, msg="dataset.oncoming_tracks.score_only needs dataset.val_camera_frame_step"
+            )
+            camera_frame_ranges = {
+                camera_id: frame_range[self.val_camera_frame_start :: val_step]
+                for camera_id, frame_range in self.camera_frame_ranges.items()
+            }
+        compute_camera_visible_intervals_cuboid_tracks(
+            cuboidtracks=cuboidtracks_oncoming,
+            camera_sensors=self.camera_sensors,
+            camera_models=self.camera_models,
+            camera_frame_ranges=camera_frame_ranges,
+            cameras_all_pixels=self.cameras_all_pixels,
+            cameras_all_rays=self.cameras_all_rays,
+            cameras_frame_valid_pixels_masks=self.cameras_frame_valid_pixels_masks,
+            valid_pixels_cuboid_tracks_params=self.valid_pixels_cuboid_tracks_params,
+            max_intersections_per_ray=1,
+            tqdm_disabled=self.tqdm_disabled,
+        )
+        if not params.score_only:
+            self._mask_lidarpoints_of_tracks(cuboidtracks_oncoming)
+
+    def _mask_lidarpoints_of_tracks(self, cuboidtracks: CuboidTracks) -> None:
+        """Marks the lidar points inside the cuboids of the tracks (valid_lidarpoints_cuboid_track_params) as invalid"""
+        cuboids_df = unpack_optional(self.cuboids_df)
+        rows = cuboids_df[
+            cuboids_df["track_id"].isin(
+                _get_observation_track_ids_for_dynamic_filter(cuboidtracks.tracks_id, self.track_split_metadata)
+            )
+        ]
+        observations = [
+            (
+                ncore.data.CuboidTrackObservation.from_dict(row)
+                if isinstance(row["bbox3"], dict)
+                else ncore.data.CuboidTrackObservation(**cast(dict[str, Any], row))
+            )
+            for row in rows.to_dict("records")
+        ]
+        observation_timestamps = rows["timestamp_us"].to_numpy()
+
+        for lidar_id, lidar_sensor in self.lidar_sensors.items():
+            n_masked_points = 0
+            lidar_frame_valid_points_masks = self.lidars_frame_valid_points_masks[lidar_id]
+            for lidar_frame_idx in tqdm.tqdm(
+                self.lidar_frame_ranges[lidar_id],
+                desc=f"Oncoming Lidar Points Masks [{lidar_id}]",
+                disable=self.tqdm_disabled,
+            ):
+                if lidar_sensor.get_frame_ray_bundle_count(lidar_frame_idx) == 0:
+                    continue
+                frame_time_start = lidar_sensor.get_frame_timestamp_us(
+                    lidar_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.START
+                )
+                frame_time_end = lidar_sensor.get_frame_timestamp_us(
+                    lidar_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.END
+                )
+                frame_observations = [
+                    observations[index]
+                    for index in np.flatnonzero(
+                        (observation_timestamps >= frame_time_start) & (observation_timestamps <= frame_time_end)
+                    )
+                ]
+                if not frame_observations:
+                    continue
+                # the same points and frame as the dynamic point masks: closest returns, end of spin
+                pc = lidar_sensor.get_frame_point_cloud(
+                    lidar_frame_idx, motion_compensation=True, with_start_points=False, return_index=0
+                )
+                outside_mask, _, _ = compute_points_outside_tracks(
+                    pc.xyz_m_end,
+                    ncore_utils.transform_cuboid_track_observations(
+                        observations=frame_observations,
+                        pose_graph=lidar_sensor.pose_graph,
+                        target_frame_id=lidar_sensor.sensor_id,
+                        target_frame_timestamp_us=frame_time_end,
+                        tqdm_disabled=True,
+                    ),
+                    self.valid_points_cuboid_track_params.track_padding_m,
+                )
+                outside = outside_mask.cpu().numpy()
+                n_masked_points += int((~outside).sum())
+                lidar_frame_valid_points_masks[lidar_frame_idx] = PackedMask(
+                    unpack_optional(lidar_frame_valid_points_masks[lidar_frame_idx]).unpacked() & outside
+                )
+            logger.info(f"{self.__class__.__name__}: {n_masked_points} lidar points of oncoming tracks in {lidar_id}")
 
     def _compute_valid_pixels_cuboidtracks(self) -> None:
         """Computes per-frame projections of cuboid track dynamic objects as valid-pixels masks"""
@@ -3189,7 +3323,9 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         )
                         if dynamic_observations is None:
                             observation_track_ids = _get_observation_track_ids_for_dynamic_filter(
-                                self.cuboidtracks_dynamic.tracks_id,
+                                self.cuboidtracks_dynamic.tracks_id
+                                # left out of the scene, the oncoming tracks' points still start no Gaussians
+                                + (self.cuboidtracks_oncoming.tracks_id if self.cuboidtracks_oncoming else []),
                                 self.track_split_metadata,
                             )
                             dynamic_rows = self.cuboids_df[self.cuboids_df["track_id"].isin(observation_track_ids)]

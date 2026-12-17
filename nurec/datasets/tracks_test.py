@@ -958,3 +958,47 @@ class InterpolateTracksPosesTest(CommonTestCase):
         self._compareTensor(
             poses[0].vec(), torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], device="cuda", dtype=torch.float32)
         )
+
+
+def _straight_drive_poses(timestamps_us: np.ndarray, x0_m: float, y_m: float, yaw_deg: float) -> np.ndarray:
+    """Poses along x at 10 m/s from x0_m, at y_m to the left, heading yaw_deg (0: along +x)."""
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None], len(timestamps_us), axis=0)
+    poses[:, :3, :3] = Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix().astype(np.float32)
+    direction = 1.0 if abs(yaw_deg) < 90 else -1.0
+    poses[:, 0, 3] = x0_m + direction * 10.0 * timestamps_us / 1e6
+    poses[:, 1, 3] = y_m
+    return poses
+
+
+def test_oncoming_tracks_are_those_against_the_rig_on_another_carriageway() -> None:
+    # the rig drives along +x at 10 m/s; tracks: our carriageway ahead, the other carriageway 15 m to the left,
+    # an oncoming car in the next lane of a town street (3.5 m), and a car crossing at 90 degrees
+    rig_timestamps = np.arange(0, 10_000_000, 100_000, dtype=np.int64)
+    rig = _straight_drive_poses(rig_timestamps, 0.0, 0.0, 0.0)
+    tracks_timestamps = rig_timestamps[::3] + 7_000  # observed at other times than the rig poses
+    specs = {"ahead": (30.0, 3.5, 0.0), "other_side": (150.0, 15.0, 180.0), "town": (80.0, 3.5, 178.0)}
+    poses = {name: _straight_drive_poses(tracks_timestamps, *spec) for name, spec in specs.items()}
+    poses["crossing"] = _straight_drive_poses(tracks_timestamps, 40.0, -20.0, 90.0)
+    tracks = CuboidTracks.Factory.from_numpy(
+        tracks_id=list(poses),
+        tracks_poses=list(poses.values()),
+        tracks_timestamps_us=[tracks_timestamps] * len(poses),
+        tracks_label_class=["automobile"] * len(poses),
+        tracks_flags=[TrackFlags.DYNAMIC] * len(poses),
+        cuboids_dims=[np.array([4.5, 1.8, 1.5], dtype=np.float32)] * len(poses),
+        device=torch.device("cpu"),
+    )
+
+    mask = CuboidTracks.Ops.mask_by_oncoming(
+        tracks, rig, rig_timestamps, min_heading_deg=135.0, min_lateral_offset_m=6.0
+    )
+
+    assert dict(zip(tracks.tracks_id, mask.tolist())) == {
+        "ahead": False,
+        "other_side": True,
+        "town": False,
+        "crossing": False,
+    }
+    assert not CuboidTracks.Ops.mask_by_oncoming(
+        CuboidTracks.Factory.empty(device=torch.device("cpu")), rig, rig_timestamps, 135.0, 6.0
+    ).any()

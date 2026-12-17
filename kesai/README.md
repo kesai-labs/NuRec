@@ -149,6 +149,23 @@ rm -rf <ceph>/kesai-nurec/exports   # once all three have finished
 `HOLDOUT=10` keeps every 10th camera frame out of the training, so `validation.yaml` compares the three, and the clip
 lengths, on frames none has seen.
 
+Oncoming traffic (experiment, off in the presets): `dataset.oncoming_tracks` leaves the tracks driving against us on
+another carriageway out of the scene, and their pixels and LiDAR points out of the training and the validation. A track
+counts when, over its poses, it heads at least `min_heading_deg` away from us and keeps at least `min_lateral_offset_m`
+to our side (median of each). On the 120 s highway clip 135 and 6 m take the 81 tracks of the other carriageway
+(12.9-24.5 m to our left) and none of ours (at most 8.6 m); oncoming cars in the next lane of a town street (3-4 m) stay.
+Its pixels leave the score, so the baseline is the same training with `score_only: true`, which leaves out only the
+same pixels of the held-out frames. The option needs a run image built after 2bd0316 (in a `SIF_DIR` of its own, the
+tools image can stay):
+
+```bash
+O="dataset.oncoming_tracks={min_heading_deg:135,min_lateral_offset_m:6,score_only:true}"   # baseline
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_oncoming_scored TRAIN_OVERRIDES="$TRAIN_OVERRIDES $O"
+sbatch --array=0 kesai/reconstruct_array.sbatch
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_oncoming_out TRAIN_OVERRIDES="${TRAIN_OVERRIDES/score_only:true/score_only:false}"
+sbatch --array=0 kesai/reconstruct_array.sbatch
+```
+
 Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): py123d holds the method
 and the JSON all values of our cameras (matrix, brightness and black offset). Copy
 `/home/user2/data/color_comparison/loading_test/matrices/kesai_color_corrections.json` from the workstation to CephFS and

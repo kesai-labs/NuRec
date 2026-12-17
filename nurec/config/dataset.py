@@ -212,6 +212,23 @@ class ValidPixelsCuboidTrackConfig(BaseConfigSchema):
     )
 
 
+class OncomingTracksConfig(BaseConfigSchema):
+    min_heading_deg: float = Field(
+        description="Least median angle between a track's heading and the rig's [deg]",
+        ge=0.0,
+        le=180.0,
+    )
+    min_lateral_offset_m: float = Field(
+        description="Least median distance of a track to the side of the rig [m]",
+        ge=0.0,
+    )
+    score_only: bool = Field(
+        default=False,
+        description="If enabled, the tracks stay in the scene and in the training, and only their pixels on the "
+        "validation frames are left out: a run that keeps them then scores the same pixels as one that leaves them out",
+    )
+
+
 class ValidPixelsSceneFlowConfig(BaseConfigSchema):
     flow_min_speed_ms: float = Field(
         description="Speed threshold to classify objects to be dynamic  [m/s]",
@@ -526,6 +543,13 @@ class NCoreDatasetConfig(_BaseDatasetSOConfig):
 
     valid_lidarpoints_cuboid_track_params: ValidLidarPointsCuboidTrackConfig
     valid_pixels_cuboid_track_params: ValidPixelsCuboidTrackConfig
+    oncoming_tracks: OncomingTracksConfig | None = Field(
+        default=None,
+        description="Dynamic tracks driving against the rig on another carriageway "
+        "(CuboidTracks.Ops.mask_by_oncoming). If set, they are left out of the scene, their pixels "
+        "(valid_pixels_cuboid_track_params) and lidar points (valid_lidarpoints_cuboid_track_params) out of the training "
+        "and the validation, and their lidar points start no Gaussians. Null: they are tracks like all others.",
+    )
     valid_pixels_scene_flow_params: ValidPixelsSceneFlowConfig
     valid_pixels_traffic_light_params: ValidPixelsTrafficLightConfig
     valid_pixels_frame_mask_params: ValidPixelsFrameMaskConfig

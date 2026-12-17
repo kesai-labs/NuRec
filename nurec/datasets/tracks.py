@@ -874,6 +874,47 @@ class CuboidTracks(Tracks):
             return track_mask
 
         @staticmethod
+        def mask_by_oncoming(
+            cuboid_tracks: CuboidTracks,
+            T_rig_world: np.ndarray,
+            T_rig_world_timestamps_us: np.ndarray,
+            min_heading_deg: float,
+            min_lateral_offset_m: float,
+        ) -> np.ndarray:
+            """Tracks driving against the rig on another carriageway.
+
+            Over a track's poses, the median angle between its heading (x axis) and the rig's is at least
+            min_heading_deg, and its median distance to the side of the rig (along the rig's y axis) at least
+            min_lateral_offset_m, each against the rig pose closest in time. T_rig_world: (N, 4, 4) rig poses in the
+            frame of the tracks, sorted by time.
+            """
+            track_mask = np.zeros((cuboid_tracks.n_tracks,), dtype=bool)
+            tracks_packinfo = cuboid_tracks.tracks_packinfo.cpu().numpy()
+            tracks_poses = cuboid_tracks.tracks_poses.matrix().detach().cpu().numpy()
+            tracks_timestamps_us = cuboid_tracks.tracks_timestamps_us.cpu().numpy()
+
+            for track_idx in range(cuboid_tracks.n_tracks):
+                start_idx, n_poses = tracks_packinfo[track_idx].tolist()
+                poses = tracks_poses[start_idx : start_idx + n_poses]
+                timestamps_us = tracks_timestamps_us[start_idx : start_idx + n_poses]
+                after = np.clip(np.searchsorted(T_rig_world_timestamps_us, timestamps_us), 1, len(T_rig_world) - 1)
+                closest = after - (
+                    timestamps_us - T_rig_world_timestamps_us[after - 1]
+                    < T_rig_world_timestamps_us[after] - timestamps_us
+                )
+                rig = T_rig_world[closest]
+                heading_cos = np.einsum("ij,ij->i", poses[:, :3, 0], rig[:, :3, 0]) / (
+                    np.linalg.norm(poses[:, :3, 0], axis=1) * np.linalg.norm(rig[:, :3, 0], axis=1)
+                )
+                heading_deg = np.degrees(np.arccos(np.clip(heading_cos, -1.0, 1.0)))
+                lateral_m = np.abs(np.einsum("ij,ij->i", poses[:, :3, 3] - rig[:, :3, 3], rig[:, :3, 1]))
+                track_mask[track_idx] = (
+                    np.median(heading_deg) >= min_heading_deg and np.median(lateral_m) >= min_lateral_offset_m
+                )
+
+            return track_mask
+
+        @staticmethod
         def split_by_visible_intervals(
             cuboid_tracks: CuboidTracks,
             visible_intervals_us: list[np.ndarray],

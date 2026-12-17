@@ -20,6 +20,7 @@ from PIL import Image
 
 import nurec.datasets.ncore as ncore_module
 
+from nurec.config.dataset import OncomingTracksConfig, ValidPixelsCuboidTrackConfig
 from nurec.config.image_resolution import AbsoluteCameraImageResolutionConfig, CameraImageResolutionGroupConfig
 from nurec.datasets.base import ActiveTileMappingPrewarmEntry, ActiveTileMappingPrewarmPlan
 from nurec.datasets.ncore import (
@@ -37,6 +38,7 @@ from nurec.datasets.samplers.holdout import compute_holdout_training_frame_mask
 from nurec.datasets.samplers.image_crop import ImageCropCameraPixelSampler
 from nurec.utils.batch import RectSubsampled
 from nurec.utils.image_resolution import ImageResolutionTransform
+from nurec.utils.misc import unpack_optional
 from nurec.utils.types import RayFlags
 
 
@@ -1760,3 +1762,113 @@ class TestActiveTileMappingPrewarmPlan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _oncoming_datasource(score_only: bool) -> NCOREDataSource:
+    """The rig drives along +x at 10 m/s; tracks ahead of it, oncoming 15 m to its left, and parked there facing it."""
+    from scipy.spatial.transform import Rotation
+
+    from nurec.datasets.tracks import CuboidTracks, TrackFlags
+
+    def drive(timestamps_us: np.ndarray, x0_m: float, y_m: float, yaw_deg: float, speed_ms: float) -> np.ndarray:
+        poses = np.repeat(np.eye(4, dtype=np.float32)[None], len(timestamps_us), axis=0)
+        poses[:, :3, :3] = Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix().astype(np.float32)
+        poses[:, 0, 3] = x0_m + speed_ms * timestamps_us / 1e6
+        poses[:, 1, 3] = y_m
+        return poses
+
+    rig_timestamps = np.arange(0, 10_000_000, 100_000, dtype=np.int64)
+    rig_edge = SimpleNamespace(T_source_target=drive(rig_timestamps, 0.0, 0.0, 0.0, 10.0), timestamps_us=rig_timestamps)
+    specs = {
+        "ahead": (30.0, 3.5, 0.0, 10.0),
+        "oncoming": (150.0, 15.0, 180.0, -10.0),
+        "parked": (60.0, 15.0, 180.0, 0.0),
+    }
+    tracks = CuboidTracks.Factory.from_numpy(
+        tracks_id=list(specs),
+        tracks_poses=[drive(rig_timestamps, *spec) for spec in specs.values()],
+        tracks_timestamps_us=[rig_timestamps] * len(specs),
+        tracks_label_class=["automobile"] * len(specs),
+        tracks_flags=[TrackFlags.DYNAMIC, TrackFlags.DYNAMIC, TrackFlags.NONE],
+        cuboids_dims=[np.array([4.5, 1.8, 1.5], dtype=np.float32)] * len(specs),
+        device=torch.device("cpu"),
+    )
+    datasource = NCOREDataSource.__new__(NCOREDataSource)
+    datasource.sequence_loader = cast(Any, SimpleNamespace(pose_graph=SimpleNamespace(get_edge=lambda *_: rig_edge)))
+    datasource.cuboidtracks_all = tracks
+    datasource.cuboidtracks_dynamic = CuboidTracks.Ops.subset_from_mask(
+        tracks, tracks.get_mask_flags_all(TrackFlags.DYNAMIC)
+    )
+    datasource.oncoming_tracks_params = OncomingTracksConfig(
+        min_heading_deg=135.0, min_lateral_offset_m=6.0, score_only=score_only
+    )
+    return datasource
+
+
+@pytest.mark.parametrize("score_only", [False, True])
+def test_oncoming_tracks_leave_the_scene_unless_they_are_only_left_unscored(score_only: bool) -> None:
+    datasource = _oncoming_datasource(score_only)
+
+    datasource._separate_oncoming_tracks()
+
+    assert unpack_optional(datasource.cuboidtracks_oncoming).tracks_id == ["oncoming"]  # a parked car is not traffic
+    assert unpack_optional(datasource.cuboidtracks_all).tracks_id == (
+        ["ahead", "oncoming", "parked"] if score_only else ["ahead", "parked"]
+    )
+    assert unpack_optional(datasource.cuboidtracks_dynamic).tracks_id == (
+        ["ahead", "oncoming"] if score_only else ["ahead"]
+    )
+
+
+@pytest.mark.parametrize("score_only", [False, True])
+def test_oncoming_pixels_are_masked_on_all_frames_or_on_the_validation_frames_only(
+    monkeypatch: pytest.MonkeyPatch, score_only: bool
+) -> None:
+    # score_only leaves the same pixels out of the validation as a run without the tracks, and nothing else
+    datasource = _oncoming_datasource(score_only)
+    datasource._separate_oncoming_tracks()
+    monkeypatch.setattr(datasource, "_compute_cuboid_tracks", lambda: None)
+    datasource.camera_frame_ranges = {"cam": range(5, 45)}
+    datasource.val_camera_frame_start, datasource.val_camera_frame_step = 0, 10
+    for name in ("camera_sensors", "camera_models", "cameras_all_pixels", "cameras_all_rays"):
+        setattr(datasource, name, {})
+    datasource.cameras_frame_valid_pixels_masks = {}
+    datasource.valid_pixels_cuboid_tracks_params = ValidPixelsCuboidTrackConfig(
+        track_padding_m=[1.0, 1.0, 0.25], frame_track_idxs=False
+    )
+    datasource.tqdm_disabled = True
+    projected: dict[str, Any] = {}
+    monkeypatch.setattr(
+        ncore_module, "compute_camera_visible_intervals_cuboid_tracks", lambda **kwargs: projected.update(kwargs)
+    )
+    lidar_masked: list[list[str]] = []
+    monkeypatch.setattr(datasource, "_mask_lidarpoints_of_tracks", lambda tracks: lidar_masked.append(tracks.tracks_id))
+
+    datasource._mask_oncoming_tracks()
+
+    assert projected["cuboidtracks"].tracks_id == ["oncoming"]
+    assert projected["camera_frame_ranges"] == {"cam": range(5, 45, 10) if score_only else range(5, 45)}
+    assert projected["cameras_frame_valid_pixels_masks"] is datasource.cameras_frame_valid_pixels_masks
+    assert lidar_masked == ([] if score_only else [["oncoming"]])
+
+
+def test_oncoming_tracks_are_found_when_no_track_is_split_into_visible_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the visible-track split ends the track computation early when no track is of its classes (20 s highway clip)
+    datasource = _oncoming_datasource(score_only=False)
+    tracks = unpack_optional(datasource.cuboidtracks_all)
+    for name in ("cuboidtracks_all", "cuboidtracks_dynamic", "cuboids_df", "cuboidtracks_oncoming"):
+        setattr(datasource, name, None)  # as _load_data leaves them
+    monkeypatch.setattr(ncore_module, "compute_cuboid_tracks", lambda **_: (tracks, MagicMock()))
+    monkeypatch.setattr(
+        ncore_module, "classify_dynamic_cuboid_tracks", lambda cuboidtracks, **_: (cuboidtracks, MagicMock())
+    )
+    split = SimpleNamespace(enabled=True, target_label_classes=["bus"], camera_ids=["cam"], min_track_distance_m=None)
+    datasource.cuboid_tracks_params = cast(Any, SimpleNamespace(camera_visibility=False, visible_track_split=split))
+    datasource.camera_sensors = cast(Any, {"cam": None})
+    datasource.time_range_us = cast(Any, None)
+    datasource.tqdm_disabled = True
+
+    datasource._compute_cuboid_tracks()
+
+    assert unpack_optional(datasource.cuboidtracks_oncoming).tracks_id == ["oncoming"]
+    assert unpack_optional(datasource.cuboidtracks_all).tracks_id == ["ahead", "parked"]

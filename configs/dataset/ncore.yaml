@@ -140,6 +140,8 @@ valid_pixels_cuboid_track_params:
   track_padding_m: [1.0, 1.0, 0.25] # Cuboid bbox padding in local box x/y/z directions [m]
   frame_track_idxs: false # If enabled, store per-frame track image buffers with per-pixel track indices
 
+oncoming_tracks: null # Dynamic tracks against the rig on another carriageway: {min_heading_deg, min_lateral_offset_m, score_only}; if set, left out of the scene, the training and the validation (score_only: out of the validation only)
+
 valid_pixels_scene_flow_params:
   flow_min_speed_ms: 1.4 # Speed threshold to classify objects to be dynamic  [m/s]
   flow_dilate_radius: 20 # dilation radius for the dynamic mask from scene flow (dilation is performed after downsampling the mask to a low-res)
