@@ -12,7 +12,7 @@ moves only the finished result folder to CephFS:
 | `preview.mp4` | the front camera over the whole clip, half resolution, from the compact scene |
 | `timing.json` | wall time, peak GPU memory and peak RAM per stage (sampled every 5 s; RAM as PSS, which counts the pages that processes share once). `export` is the export job's, `fetch` the copy of its result to the GPU node |
 | `parsed.yaml` | the resolved training config |
-| `commits.json` | NuRec and py123d commits, image digests, label log (its folder names the autolabeler's recipe), clip, compression level, colour correction, hold-out |
+| `commits.json` | NuRec commit of the images, commit of the checkout (`kesai`: these scripts and the presets), py123d commit, image digests, label log (its folder names the autolabeler's recipe), clip, compression level, colour correction, hold-out |
 | `failed_stages.txt` | only if the compression check or the preview failed; the scene itself is complete |
 | `log.txt` | the job's log |
 

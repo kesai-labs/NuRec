@@ -28,7 +28,7 @@
 #                once the scene is finished
 #   EXPORT_ONLY  1: export the clip to EXPORT_ROOT and stop
 #   KEEP_EXPORT  1: leave the clip's export in EXPORT_ROOT for the next variant of the scene (pilot)
-#   NUREC_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
+#   NUREC_COMMIT, KESAI_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
 set -euo pipefail
 CLIP_ID=$1 LABEL_LOG=$2 START_S=$3 DURATION_S=$4 OUT_ROOT=$5
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -245,6 +245,7 @@ awk 'NR == FNR { t[NR] = $1; v[NR] = $2; m[NR] = $3; n = NR; next }
 cat >"$W/result/commits.json" <<EOF
 {
   "nurec": "${NUREC_COMMIT:-}",
+  "kesai": "${KESAI_COMMIT:-}",
   "py123d": "${PY123D_COMMIT:-}",
   "nurec_run_image": "${NUREC_RUN_IMAGE:-}",
   "nurec_tools_image": "${NUREC_TOOLS_IMAGE:-}",

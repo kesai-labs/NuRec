@@ -79,6 +79,7 @@ def run(tmp_path: Path):
             "AT_PREVIEW": at_preview,
             "KEEP_WORK": "1",
             "CUDA_VISIBLE_DEVICES": "3",
+            "KESAI_COMMIT": "c0ffee",
             **extra,
         }
         args = [clip, f"/logs/{log}", "0.000", duration_s, str(tmp_path / "out")]
@@ -245,6 +246,7 @@ def test_commits_json_says_how_the_scene_was_made(run, tmp_path: Path) -> None:
     assert run(LEVEL="5").returncode == 0
     made = json.loads((tmp_path / "out" / "clip" / "commits.json").read_text())
     assert (made["compression_level"], made["color_correction"], made["holdout"]) == (5, "/color.json", None)
+    assert made["kesai"] == "c0ffee"  # the checkout's scripts and presets; "nurec" is the image's code
 
 
 def test_an_export_alone_goes_to_export_root_and_nothing_else_runs(run, tmp_path: Path) -> None:

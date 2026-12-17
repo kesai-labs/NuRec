@@ -26,6 +26,9 @@ def run(tmp_path: Path):
     (tmp_path / "bin" / "apptainer").write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/apptainer.txt\n')
     (tmp_path / "bin" / "apptainer").chmod(0o755)
     (tmp_path / "submit" / "kesai" / "reconstruct_array.sbatch").symlink_to(SCRIPT)
+    checkout = ["git", "-C", str(tmp_path / "submit"), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(tmp_path / "submit")], check=True)  # the NuRec checkout, a stand-in
+    subprocess.run([*checkout, "commit", "-q", "--allow-empty", "-m", "presets"], check=True)
     (tmp_path / "node").mkdir()
     weights = tmp_path / "sif" / "torch" / "hub" / "checkpoints" / "alexnet-owt-7be5be79.pth"
     weights.parent.mkdir(parents=True)
@@ -125,8 +128,27 @@ def test_nurec_runs_in_one_container_for_the_whole_job(run, tmp_path: Path, clip
     assert _env(tmp_path)["RUN_NUREC"] == f"apptainer run --pwd /app/run.runfiles/_main instance://{instance}"
     calls = (tmp_path / "apptainer.txt").read_text().splitlines()
     work, torch = f"{tmp_path}/node/kesai-nurec-7", f"{tmp_path}/sif/torch"
-    assert f"instance start --nv --bind {work} --bind {torch} {tmp_path}/sif/nurec-run.sif {instance}" in calls
+    presets = f"{tmp_path}/submit/configs/apps/kesai:/app/run.runfiles/_main/configs/apps/kesai:ro"
+    image = f"{tmp_path}/sif/nurec-run.sif"
+    assert f"instance start --nv --bind {work} --bind {torch} --bind {presets} {image} {instance}" in calls
     assert calls[-1] == f"instance stop {instance}"  # also after a failure
+
+
+def test_the_checkouts_commit_goes_with_the_scene(run, tmp_path: Path) -> None:
+    # the presets and the scripts come from the checkout, the NuRec code from the image (NUREC_COMMIT)
+    assert run().returncode == 0
+    head = subprocess.run(["git", "-C", str(tmp_path / "submit"), "rev-parse", "HEAD"], capture_output=True, text=True)
+    assert _env(tmp_path)["KESAI_COMMIT"] == head.stdout.strip()
+
+
+def test_the_container_reads_the_kesai_presets_of_the_checkout(run, tmp_path: Path) -> None:
+    # the image keeps the presets of the commit it was built from (e472007 on the cluster): the budget per 30 s of
+    # 6482ea9 would never reach the training, and commits.json would name a commit whose presets did not run
+    assert run().returncode == 0
+    start = [
+        call for call in (tmp_path / "apptainer.txt").read_text().splitlines() if call.startswith("instance start")
+    ]
+    assert f"--bind {tmp_path}/submit/configs/apps/kesai:/app/run.runfiles/_main/configs/apps/kesai:ro" in start[0]
 
 
 def test_the_export_array_exports_only_and_starts_no_container(run, tmp_path: Path) -> None:
