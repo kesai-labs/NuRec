@@ -38,6 +38,7 @@ py_library(
         "registry.py",
         "render_losses.py",
         "utils.py",
+        "vehicle_symmetry.py",
     ],
     deps = [
         ":pylib_camera_loss_masks",
@@ -132,6 +133,15 @@ pytest_test(
         ":pylib",
         "//nurec/libs/losses/orchestration:pylib",
         pip_requirement("omegaconf"),
+    ],
+)
+
+pytest_test(
+    name = "vehicle_symmetry_test",
+    srcs = ["vehicle_symmetry_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("torch"),
     ],
 )
 
