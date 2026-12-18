@@ -30,6 +30,9 @@
 #   road, so until then they are all the scene has, spread over the whole drive. So does the vehicles' warm-up (Fourier
 #   features frozen for the first 10,000 steps), so that each vehicle gets the warm-up it gets in 30 s. Harmonizer
 #   training is off in this recipe, so its steps stay.
+# - vehicles start with up to 5,000 points each (NuRec's per-track default), without H10's cap of 300,000 for all of
+#   them: the start grows with the number of vehicles. Under the cap, the 155 vehicles of a 120 s highway clip shared
+#   300,000 points, and before e21902a the truck ahead in it got none (jobs 15532, 15569, 15570).
 # - the artifact stays uncompressed: kesai/reconstruct_clip.sh compresses it as a stage of its own, so the
 #   loss of the compact scene can be measured against the full one.
 
@@ -93,6 +96,8 @@ model:
         num_random_points: ${eval:'int(100000 * ${kesai_budget.scale})'}
     dynamic_rigids:
       fourier_freeze_until_step: ${eval:'int(10000 * ${kesai_budget.scale})'}
+      initialization:
+        num_point_cloud_points_in_layer: null  # H10's 300,000 for all vehicles: up to 5,000 for each instead
   post_processing:
     b:
       scheduler_decay_max_steps: ${dataset.n_samples_per_epoch}
