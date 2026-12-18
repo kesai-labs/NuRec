@@ -5,14 +5,16 @@ import contextlib
 import sys
 import unittest
 
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn.functional as F
 
 # Import to trigger loss function registration
 import nurec.libs.losses.models.loss_fns  # noqa: F401
+import nurec.libs.losses.models.render_losses as render_losses_mod
 
 from nurec.config.trainer import TrainerConfig
 from nurec.datasets.ncore import NCOREDataset
@@ -24,6 +26,7 @@ from nurec.libs.losses.models.render_losses import (
     NodeSemanticGaussiansLoss,
     NormalLoss,
     RoadGaussiansLoss,
+    VehicleSymmetryLoss,
 )
 from nurec.libs.losses.orchestration.config import LossConfig, LossItemConfig
 from nurec.libs.losses.orchestration.loss_accumulator import LossAccumulator
@@ -1683,3 +1686,122 @@ class TestNodeSemanticGaussiansLossLabelValidation(unittest.TestCase):
 
         # Should not raise because lambda_=0 causes early return
         loss.initialize(mock_dataset)
+
+
+# Vehicle symmetry loss tests
+
+
+class _VehicleNode:
+    """Stand-in for the vehicle layer: the accessors the vehicle_symmetry loss reads, one vehicle unless told."""
+
+    def __init__(self, positions: torch.Tensor, albedo: torch.Tensor | None = None) -> None:
+        n = len(positions)
+        self.positions = torch.nn.Parameter(positions.clone())
+        self.rotations = torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(n, 1))
+        self.scales = torch.nn.Parameter(torch.full((n, 3), -2.0))
+        self.densities = torch.nn.Parameter(torch.zeros(n, 1))
+        self.features_albedo = torch.nn.Parameter(torch.full((n, 3), 0.5) if albedo is None else albedo.clone())
+        self.gaussian_cuboid_ids = torch.zeros(n, 1, dtype=torch.int32)
+        self.cuboid_tracks = SimpleNamespace(n_tracks=1)
+
+    def get_positions(self) -> torch.Tensor:
+        return self.positions
+
+    def get_rotations(self, quaternion_format: str, preactivation: bool = False) -> torch.Tensor:
+        assert quaternion_format == "wxyz" and not preactivation
+        return F.normalize(self.rotations, dim=-1)
+
+    def get_scales(self, preactivation: bool = False) -> torch.Tensor:
+        return torch.exp(self.scales)
+
+    def get_densities(self, preactivation: bool = False) -> torch.Tensor:
+        return torch.sigmoid(self.densities)
+
+    def grow(self, rows: int) -> None:
+        """Rows appended, as MCMC's addition does: copies of row 0."""
+        for name in ("positions", "rotations", "scales", "densities", "features_albedo"):
+            old = getattr(self, name).detach()
+            setattr(self, name, torch.nn.Parameter(torch.cat([old, old[:1].repeat(rows, 1)])))
+        self.gaussian_cuboid_ids = torch.cat([self.gaussian_cuboid_ids, self.gaussian_cuboid_ids[:1].repeat(rows, 1)])
+
+
+class TestVehicleSymmetryLoss(unittest.TestCase):
+    # three mirror-symmetric pairs, rows k and k + 3, and the pair of rows 6 and 7: y 0.5 and -0.45, 5 cm from each
+    # other's mirror image, with the colours 0.2 and 0.8; the three symmetric pairs hold the plane at y = 0
+    SYMMETRIC = torch.tensor([[-1.0, 0.6, 0.4], [0.0, 0.9, 1.0], [1.0, 0.7, 0.2]])
+    ODD_PAIR = torch.tensor([[2.0, 0.5, 0.5], [2.0, -0.45, 0.5]])
+
+    def _points(self) -> torch.Tensor:
+        return torch.cat([self.SYMMETRIC, self.SYMMETRIC * torch.tensor([1.0, -1.0, 1.0]), self.ODD_PAIR])
+
+    def _albedo(self) -> torch.Tensor:
+        albedo = torch.full((8, 3), 0.5)
+        albedo[6], albedo[7] = 0.2, 0.8
+        return albedo
+
+    def _loss(self) -> VehicleSymmetryLoss:
+        config = LossItemConfig.model_validate(
+            {
+                "fn": "l1",
+                "lambda_": 1.0,
+                "reduce": {"name": "mean"},
+                "layer_name": "dynamic_rigids",
+                "max_pair_distance_m": 0.1,
+                "pair_every": 100,
+                "lambdas": {"position": 1.0, "shape": 1.0, "opacity": 1.0, "colour": 1.0},
+            }
+        )
+        return VehicleSymmetryLoss(config, MockTrainerConfig())
+
+    @staticmethod
+    def _step(loss: VehicleSymmetryLoss, node: _VehicleNode, step: int):
+        loss.update_step_train_batch_start(epoch=0, global_step=step, system=None)
+        return loss(results=None, target=None, model=SimpleNamespace(gaussians_nodes={"dynamic_rigids": node}))
+
+    def test_a_mirrored_vehicle_costs_nothing(self) -> None:
+        node = _VehicleNode(torch.cat([self.SYMMETRIC, self.SYMMETRIC * torch.tensor([1.0, -1.0, 1.0])]))
+        self.assertEqual(self._step(self._loss(), node, 1).reduced_value.item(), 0.0)
+
+    def test_an_asymmetric_pair_is_pulled_toward_mirror_images(self) -> None:
+        node = _VehicleNode(self._points(), self._albedo())
+        self._step(self._loss(), node, 1).reduced_value.backward()
+        position_grad, colour_grad = (
+            cast(torch.Tensor, node.positions.grad),
+            cast(torch.Tensor, node.features_albedo.grad),
+        )
+        with torch.no_grad():
+            y = node.positions[:, 1] - 0.01 * position_grad[:, 1]
+            colour = node.features_albedo - 0.01 * colour_grad
+        self.assertLess(abs(y[6] + y[7]).item(), 0.05)
+        self.assertLess((colour[7] - colour[6]).abs().max().item(), 0.6)
+
+    def test_pairs_farther_than_the_limit_cost_nothing(self) -> None:
+        node = _VehicleNode(self.SYMMETRIC)  # one side only
+        self.assertIsNone(self._step(self._loss(), node, 1))
+
+    def test_a_row_moved_after_pairing_is_skipped(self) -> None:
+        node, loss = _VehicleNode(self._points(), self._albedo()), self._loss()
+        self.assertGreater(self._step(loss, node, 1).reduced_value.item(), 0.0)
+        with torch.no_grad():
+            node.positions[6, 0] += 1.0  # a relocation wrote another Gaussian into row 6
+        self.assertEqual(self._step(loss, node, 2).reduced_value.item(), 0.0)
+
+    def test_pairs_are_found_again_every_pair_every_steps(self) -> None:
+        node, loss = _VehicleNode(self._points(), self._albedo()), self._loss()
+        steps: list[int] = []
+        real = render_losses_mod.mirror_pairs
+
+        def counting(*args, **kwargs):
+            steps.append(step)
+            return real(*args, **kwargs)
+
+        with patch.object(render_losses_mod, "mirror_pairs", side_effect=counting):
+            for step in range(1, 202):
+                self._step(loss, node, step)
+        self.assertEqual(steps, [1, 101, 201])
+
+    def test_rows_added_by_growth_wait_for_the_next_pairing(self) -> None:
+        node, loss = _VehicleNode(self._points(), self._albedo()), self._loss()
+        before = self._step(loss, node, 1).reduced_value.item()
+        node.grow(3)
+        self.assertEqual(self._step(loss, node, 2).reduced_value.item(), before)

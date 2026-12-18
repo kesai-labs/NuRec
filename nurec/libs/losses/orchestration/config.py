@@ -80,6 +80,10 @@ class LossItemConfig(BaseConfigSchema):
     range: float | None = None
     rotation_lambda: float | None = None
 
+    # Vehicle symmetry (with layer_name and lambdas)
+    max_pair_distance_m: float | None = None
+    pair_every: int | None = None
+
     # BackgroundInTrackGaussian
     layer_names: list[str] | None = None
     density_logits_min: float = -20.0

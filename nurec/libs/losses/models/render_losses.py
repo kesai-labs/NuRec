@@ -24,6 +24,13 @@ from nurec.libs.losses.models.utils import (
     create_window,
     get_rendered_visibility_mask,
 )
+from nurec.libs.losses.models.vehicle_symmetry import (
+    MirrorPairs,
+    covariances,
+    mirror_pairs,
+    mirror_positions,
+    mirror_rotations_wxyz,
+)
 from nurec.libs.losses.orchestration.config import AccumulatorLoss, LossItemConfig, LossReturn
 from nurec.models.background import EnvMapType, SkyEnvMapBackground
 from nurec.models.base import BaseModel
@@ -1004,6 +1011,71 @@ class OutOfBoundLoss(BaseRenderLoss):
             loss,
             torch.zeros_like(loss),
         )
+
+
+@register_loss("vehicle_symmetry")
+class VehicleSymmetryLoss(BaseRenderLoss):
+    """Pulls each vehicle Gaussian toward the mirror image of its partner on the other side of the vehicle.
+
+    The partners (vehicle_symmetry.mirror_pairs) are found again every pair_every steps, on the step after MCMC's
+    relocation, and whenever the layer has fewer rows than at the pairing. Between pairings a pair whose Gaussians
+    have moved farther apart than max_pair_distance_m (a row that a relocation reused) is skipped, and rows that MCMC
+    added wait for the next pairing. Terms, each weighted by lambdas: position, shape (covariance), opacity and base
+    colour (albedo); the view-dependent colour changes with the viewing direction and is left out.
+    """
+
+    def __init__(self, config: LossItemConfig, trainer_config: TrainerConfig, **kwargs) -> None:
+        super().__init__("vehicle_symmetry", config, trainer_config, **kwargs)
+        self.layer_name = unpack_optional(config.layer_name)
+        self.max_pair_distance_m = unpack_optional(config.max_pair_distance_m)
+        self.pair_every = unpack_optional(config.pair_every)
+        self.lambdas = unpack_optional(config.lambdas)
+        self.global_step = 0
+        self.pairs: MirrorPairs | None = None
+        self.paired_rows = 0
+
+    def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
+        self.global_step = global_step
+        return super().update_step_train_batch_start(epoch, global_step, system, **kwargs)
+
+    def forward(
+        self,
+        results: GaussiansCompositeReturn,
+        target: DataAndRenderingBatch,
+        model: BaseModel,
+    ) -> Optional[LossReturn]:
+        node = cast(RigidGaussianModel, cast(GaussiansComposite, model).gaussians_nodes[self.layer_name])
+        positions = node.get_positions()
+        track_ids = node.gaussian_cuboid_ids.view(-1).long()
+        if self.pairs is None or len(positions) < self.paired_rows or self.global_step % self.pair_every == 1:
+            self.pairs = mirror_pairs(
+                positions.detach(), track_ids, node.cuboid_tracks.n_tracks, self.max_pair_distance_m
+            )
+            self.paired_rows = len(positions)
+
+        i, j, plane_offsets = self.pairs
+        offset = positions[i] - mirror_positions(positions[j], track_ids[j], plane_offsets)
+        kept = offset.detach().norm(dim=1) <= self.max_pair_distance_m
+        if not kept.any():
+            return None
+        i, j = i[kept], j[kept]
+
+        rotations, scales = node.get_rotations("wxyz"), node.get_scales()
+        # with temporal appearance, the first Fourier band: the colour at no time offset
+        albedo: torch.Tensor = node.features_albedo[:, 0] if node.features_albedo.dim() == 3 else node.features_albedo
+        densities = node.get_densities()
+        terms = {
+            "position": offset[kept].abs().mean(),
+            "shape": (
+                covariances(rotations[i], scales[i]) - covariances(mirror_rotations_wxyz(rotations[j]), scales[j])
+            )
+            .abs()
+            .mean(),
+            "opacity": (densities[i] - densities[j]).abs().mean(),
+            "colour": (albedo[i] - albedo[j]).abs().mean(),
+        }
+        total = torch.stack([self.lambdas[name] * value for name, value in terms.items()]).sum()
+        return self.apply_loss_fn(total, torch.zeros_like(total))
 
 
 def ground_rotation_weight_is_safe(rotation_lambda: float | None) -> bool:
