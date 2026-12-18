@@ -49,7 +49,10 @@ and `nurec-tools.tar` (from `bazel-bin/apps/load_nurec_tools_image_oci/`), then 
 ```bash
 cd <ceph>/kesai-nurec/sif
 apptainer build nurec-run.sif docker-archive://nurec-run.tar
-apptainer build nurec-tools.sif docker-archive://nurec-tools.tar
+# the login node kills mksquashfs on the 13.6 GB tools image (18 Dec): it is built on a node of the partition
+srun --partition=low --cpus-per-task=8 --mem=64G --time=01:30:00 --job-name=kesai-sif bash -c \
+  'APPTAINER_TMPDIR=/tmp/kesai-sif-$SLURM_JOB_ID; mkdir -p $APPTAINER_TMPDIR; export APPTAINER_TMPDIR
+   apptainer build nurec-tools.sif docker-archive://nurec-tools.tar; rm -rf $APPTAINER_TMPDIR'
 sha256sum nurec-run.sif > nurec-run.sif.sha256
 sha256sum nurec-tools.sif > nurec-tools.sif.sha256
 echo <NuRec commit the images were built from> > nurec-commit.txt
