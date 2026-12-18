@@ -1902,9 +1902,13 @@ def run_lidar_segmentation_parallel(
     """Segment one LiDAR's frames in worker processes spread over the GPUs.
 
     Each worker writes its chunk to ``output_path/lidar_seg/<lidar_id>/chunk_<i>``; there are no more chunks
-    than frames. ``merge_lidar_segmentation_chunks`` merges the chunks of all LiDARs once every LiDAR is done.
+    than frames. ``merge_lidar_segmentation_chunks`` merges the chunks of all LiDARs once every LiDAR is done. A
+    LiDAR without a frame gets no chunk.
     """
 
+    if not frame_timestamps_us:
+        logging.info(f"{lidar_id}: no sweep, no LiDAR segmentation")
+        return
     num_gpus = torch.cuda.device_count()
     if num_gpus == 0:
         raise RuntimeError("No CUDA device available")
@@ -3287,7 +3291,7 @@ def ncore_aux_data(
             params.lidar_seg_camvis
             and params.parallel_mode
             and cam_seg_output_fp is not None
-            and sensor_ranges.lidar_frame_ranges
+            and (output_path / "lidar_seg").exists()  # none if no LiDAR had a sweep
         ):
             merge_lidar_segmentation_chunks(output_path)
             if not params.visualize:  # the visualizations of parallel mode are inside the chunk folders

@@ -1926,6 +1926,29 @@ def test_parallel_lidar_segmentation_gives_each_lidar_its_own_chunks(tmp_path: P
     ]
 
 
+def test_a_lidar_without_sweeps_starts_no_worker(tmp_path: Path) -> None:
+    """A LiDAR without a sweep in the clip is skipped: no chunk, no worker, and no error from splitting no frames."""
+    context = MagicMock()
+    params = MagicMock(zarr_store_type="itar", lidar_seg_ensemble_cuda=False, visualize=False)
+    with (
+        patch("apps.av.aux_gen.ncore_aux_data.torch.cuda.device_count", return_value=1),
+        patch("apps.av.aux_gen.ncore_aux_data.multiprocessing.get_context", return_value=context),
+    ):
+        run_lidar_segmentation_parallel(
+            opened_sequence=MagicMock(),
+            params=params,
+            output_path=tmp_path,
+            cam_seg_fp=tmp_path / "camera.aux.sseg.zarr.itar",
+            lidar_id="lidar_side_right",
+            camera_ids=["camera"],
+            frame_timestamps_us=[],
+            num_threads=8,
+        )
+
+    context.Process.assert_not_called()
+    assert not (tmp_path / "lidar_seg").exists()
+
+
 def test_shared_segmentation_requires_statistics_alongside_an_auxiliary_mask() -> None:
     """A missing counters buffer must fail loudly instead of writing zeros."""
     processor = SharedSegmentationFrameProcessor(
