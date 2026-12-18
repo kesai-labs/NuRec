@@ -66,8 +66,8 @@ On the 120 s highway clip, on the cluster: run A (the fixes of 18 Dec, no symmet
 with one weight, set in the local smoke run so the term is about a tenth of the image loss at step 1,000.
 
 - **Seen side**, held-out PSNR (every 10th frame, as now), overall and on the vehicle classes.
-- **Hidden side**, mirror-swap PSNR: the trained scene with every vehicle mirrored about its plane (positions,
-  rotations, and the spherical harmonics coefficients that are odd in y flipped in sign), scored by NuRec's own
+- **Hidden side**, mirror-swap PSNR: the trained scene with every vehicle mirrored about its plane (positions and
+  rotations; the view-dependent colour set to 0, as the plan's ruling explains), scored by NuRec's own
   validation on the vehicle pixels of the held-out frames (planned through `mode=val` with `resume` on the run's
   checkpoint; not tried yet). In that render the
   side facing the camera is made of the hidden side's Gaussians. It assumes the real vehicle is symmetric. Plates and
