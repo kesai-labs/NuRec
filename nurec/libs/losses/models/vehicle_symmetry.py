@@ -91,3 +91,26 @@ def covariances(rotations_wxyz: torch.Tensor, scales: torch.Tensor) -> torch.Ten
         dim=-1,
     ).reshape(-1, 3, 3)
     return rotation @ torch.diag_embed(scales**2) @ rotation.transpose(-1, -2)
+
+
+def mirror_layer_state(state: dict[str, torch.Tensor], layer: str, max_distance_m: float) -> dict[str, torch.Tensor]:
+    """A trained model's state with the Gaussians of one rigid layer mirrored about their vehicles' planes.
+
+    For the vehicle symmetry benchmark's mirror-swap score: each vehicle's plane from mirror_pairs, positions mirrored
+    about it, rotations turned the other way (mirror_rotations_wxyz), and the view-dependent colour (features_specular)
+    set to 0, as its mirror image is not a plain copy. Every other entry is the state's own; the state is not changed.
+    """
+    suffixes = [f"gaussians_nodes.{layer}.{name}" for name in ("positions", "rotations", "features_specular")]
+    suffixes.append(f"gaussians_nodes.{layer}.gaussian_cuboid_ids")
+    found = [[key for key in state if key.endswith(suffix)] for suffix in suffixes]
+    if any(len(keys) != 1 for keys in found):
+        raise KeyError(f"one key each ending in {suffixes}; found {found}")
+    positions_key, rotations_key, specular_key, ids_key = (keys[0] for keys in found)
+    positions, track_ids = state[positions_key], state[ids_key].view(-1).long()
+    plane_offsets = mirror_pairs(positions, track_ids, int(track_ids.max()) + 1, max_distance_m).plane_offsets
+    return {
+        **state,
+        positions_key: mirror_positions(positions, track_ids, plane_offsets),
+        rotations_key: mirror_rotations_wxyz(state[rotations_key]),
+        specular_key: torch.zeros_like(state[specular_key]),
+    }

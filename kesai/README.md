@@ -169,6 +169,23 @@ export OUT_ROOT=<ceph>/kesai-nurec/pilot_oncoming_out TRAIN_OVERRIDES="${TRAIN_O
 sbatch --array=0 kesai/reconstruct_array.sbatch
 ```
 
+Vehicle symmetry (experiment, off in the presets; `kesai/vehicle_symmetry_design.md`): `loss.vehicle_symmetry` pulls
+each vehicle Gaussian toward the mirror image of its partner on the other side of the vehicle. Its benchmark is the
+120 s clip trained with weight 0 and with weight 0.01, both with `MIRROR_SCORE=1`. That adds a stage after the preview:
+the trained vehicles are mirrored about their planes (`kesai/mirror_vehicles.py`, in NuRec's environment) and the
+training's validation runs again on the mirrored model, as `validation_mirror.yaml`. Each vehicle then shows its other
+side where the cameras saw it, so the score drops less for a vehicle whose two sides match. The loss goes in when,
+from weight 0 to weight 0.01, the vehicles' PSNR (`test/cpsnr/car`, `bus`, `truck`) in `validation_mirror.yaml` rises by
+1 dB or more and in `validation.yaml` falls by 0.1 dB at most. Both need a run image built from the commit that added
+`kesai/mirror_vehicles.py` or later (`git log -1 --format=%h -- kesai/mirror_vehicles.py`):
+
+```bash
+export MIRROR_SCORE=1 OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_off
+sbatch --array=0 kesai/reconstruct_array.sbatch
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_on TRAIN_OVERRIDES="$TRAIN_OVERRIDES loss.vehicle_symmetry.lambda_=0.01"
+sbatch --array=0 kesai/reconstruct_array.sbatch
+```
+
 Colour correction (recordings before 14 Dec 2026 16:57 only; later ones are exported as stored): py123d holds the method
 and the JSON all values of our cameras (matrix, brightness and black offset). Copy
 `/home/user2/data/color_comparison/loading_test/matrices/kesai_color_corrections.json` from the workstation to CephFS and

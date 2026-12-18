@@ -3,9 +3,15 @@
 
 import math
 
+import pytest
 import torch
 
-from nurec.libs.losses.models.vehicle_symmetry import covariances, mirror_pairs, mirror_rotations_wxyz
+from nurec.libs.losses.models.vehicle_symmetry import (
+    covariances,
+    mirror_layer_state,
+    mirror_pairs,
+    mirror_rotations_wxyz,
+)
 
 
 LIMIT_M = 0.1
@@ -95,3 +101,43 @@ def test_the_covariance_holds_the_squared_scales_along_the_gaussians_axes() -> N
     torch.testing.assert_close(
         covariances(quarter_turn_about_z, scales), torch.diag(torch.tensor([0.04, 0.25, 0.01]))[None]
     )
+
+
+def _layer_state(prefix: str, positions: torch.Tensor, track_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    """A rigid layer's keys in a trained model's state, as the checkpoint holds them."""
+    n = len(positions)
+    return {
+        f"{prefix}.positions": positions,
+        f"{prefix}.rotations": torch.nn.functional.normalize(torch.randn(n, 4), dim=1),
+        f"{prefix}.features_albedo": torch.rand(n, 20, 3),
+        f"{prefix}.features_specular": torch.rand(n, 45),
+        f"{prefix}.gaussian_cuboid_ids": track_ids.int(),
+    }
+
+
+def test_mirror_layer_state_mirrors_only_that_layer() -> None:
+    # two vehicles, the first shifted 4 cm in its box: each is mirrored about its own plane
+    shift = torch.tensor([0.0, 0.04, 0.0])
+    positions = torch.cat([_vehicle() + shift, _vehicle()])
+    planes = torch.tensor([0.04] * len(_vehicle()) + [0.0] * len(_vehicle()))
+    ids = torch.tensor([0] * len(_vehicle()) + [1] * len(_vehicle()))
+    vehicles = _layer_state("model.gaussians_nodes.dynamic_rigids", positions, ids)
+    background = _layer_state("model.gaussians_nodes.background", torch.rand(5, 3), torch.zeros(5))
+    steps = "model.gaussians_strategy.invisible_steps.dynamic_rigids"  # the layer's name, not its Gaussians
+    state = {**vehicles, **background, steps: torch.zeros(144)}
+    mirrored = mirror_layer_state(state, "dynamic_rigids", LIMIT_M)
+    assert mirrored.keys() == state.keys()
+    prefix = "model.gaussians_nodes.dynamic_rigids"
+    expected = positions * torch.tensor([1.0, -1.0, 1.0]) + torch.stack([0 * planes, 2 * planes, 0 * planes], dim=1)
+    assert torch.allclose(mirrored[f"{prefix}.positions"], expected, atol=1e-5)
+    assert torch.equal(mirrored[f"{prefix}.rotations"], mirror_rotations_wxyz(state[f"{prefix}.rotations"]))
+    assert torch.equal(mirrored[f"{prefix}.features_specular"], torch.zeros(144, 45))
+    for key in (f"{prefix}.features_albedo", f"{prefix}.gaussian_cuboid_ids", *background, steps):
+        assert mirrored[key] is state[key]
+    assert torch.equal(state[f"{prefix}.positions"], positions)  # the state handed in is left as it was
+
+
+def test_mirror_layer_state_names_the_keys_it_could_not_find() -> None:
+    state = _layer_state("model.gaussians_nodes.background", torch.rand(5, 3), torch.zeros(5))
+    with pytest.raises(KeyError, match="gaussians_nodes.dynamic_rigids.positions"):
+        mirror_layer_state(state, "dynamic_rigids", LIMIT_M)

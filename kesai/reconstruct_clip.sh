@@ -28,6 +28,8 @@
 #                once the scene is finished
 #   EXPORT_ONLY  1: export the clip to EXPORT_ROOT and stop
 #   KEEP_EXPORT  1: leave the clip's export in EXPORT_ROOT for the next variant of the scene (pilot)
+#   MIRROR_SCORE 1: validate the trained model with its vehicles mirrored too, as validation_mirror.yaml (the
+#                symmetry benchmark)
 #   NUREC_COMMIT, KESAI_COMMIT, PY123D_COMMIT, NUREC_RUN_IMAGE, NUREC_TOOLS_IMAGE: written to commits.json
 set -euo pipefail
 CLIP_ID=$1 LABEL_LOG=$2 START_S=$3 DURATION_S=$4 OUT_ROOT=$5
@@ -205,8 +207,9 @@ stage ego_masks "${PY[@]}" "$HERE/ego_masks.py" "$SEQ_DIR" "$W/ego_masks" "${CAM
 MASKS=$(for c in "${CAMERAS[@]}"; do printf '%s:%s,' "$c" "$W/ego_masks/$c.png"; done)
 
 # 3) training, then validation against the recorded images (trainval: "train" alone never validates)
-TRAIN_ARGS=(dataset.path="$SEQ_JSON" out_dir="$W/train" mode=trainval logger.run_id="$CLIP_ID"
-  "++dataset.camera_mask_overrides={${MASKS%,}}" "${OVERRIDES[@]}")
+RUN_ARGS=(dataset.path="$SEQ_JSON" logger.run_id="$CLIP_ID" "++dataset.camera_mask_overrides={${MASKS%,}}"
+  "${OVERRIDES[@]}")
+TRAIN_ARGS=(out_dir="$W/train" mode=trainval "${RUN_ARGS[@]}")
 stage train "${NUREC[@]}" main --config-name="$CONFIG" "${TRAIN_ARGS[@]}"
 FULL=$(find "$W/train" -name last.usdz | head -1)
 cp "$(find "$W/train" -path '*/val/metrics.yaml' | head -1)" "$W/result/validation.yaml"
@@ -233,6 +236,21 @@ preview() {
   cp "$(find "$W/preview" -name '*.mp4' | head -1)" "$W/result/preview.mp4"
 }
 extra preview preview
+
+# 7) MIRROR_SCORE=1: the vehicles' hidden side (kesai/vehicle_symmetry_design.md). The trained vehicles mirrored about
+# their planes, then the training's validation of the mirrored model: a vehicle whose hidden side is its seen side's
+# mirror image scores as well as before. The tool runs in NuRec's container, which sees only the work folder of ours
+# and none of our variables, and run-script passes no arguments: they go next to it, in mirror_vehicles.json. Layer and
+# pair limit as the preset's loss.vehicle_symmetry
+mirror() {
+  cp "$HERE/mirror_vehicles.py" "$W/mirror_vehicles.py"
+  printf '{"input": "%s", "output": "%s", "layer": "dynamic_rigids", "max_pair_distance_m": 0.1}\n' \
+    "$(find "$W/train" -name last.ckpt | head -1)" "$W/mirror.ckpt" >"$W/mirror_vehicles.json"
+  "${NUREC[@]}" run-script "$W/mirror_vehicles.py"
+  "${NUREC[@]}" main --config-name="$CONFIG" out_dir="$W/mirror" mode=val resume="$W/mirror.ckpt" "${RUN_ARGS[@]}"
+  cp "$(find "$W/mirror" -path '*/val/metrics.yaml' | head -1)" "$W/result/validation_mirror.yaml"
+}
+[ "${MIRROR_SCORE:-0}" != 1 ] || extra mirror mirror
 
 if [ "${KEEP_FULL:-0}" = 1 ]; then
   cp "$FULL" "$W/result/full.usdz"

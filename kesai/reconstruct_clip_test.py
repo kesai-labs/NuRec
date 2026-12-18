@@ -29,8 +29,19 @@ case $1 in
     eval "${AT_EXPORT:-true}" ;;
   ncore-aux-data) cp "$AUX"/*.itar "$(KEY=--output-dir value "$@")" ;;
   main)
-    d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/artifacts" "$d/val"
+    d=$(KEY=out_dir value "$@")/clip; mkdir -p "$d/val"
+    if [ "$(KEY=mode value "$@")" = val ]; then echo "test/psnr: 21.0" > "$d/val/metrics.yaml"; exit 0; fi
+    mkdir -p "$d/artifacts" "$d/checkpoints"; echo trained > "$d/checkpoints/last.ckpt"
     echo full > "$d/artifacts/last.usdz"; echo "test/psnr: 27.5" > "$d/val/metrics.yaml"; eval "${AT_TRAIN:-true}" ;;
+  run-script)
+    [ "${FAIL_MIRROR:-0}" = 0 ] || exit 1
+    python3 - "${2%.py}.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1]))
+words = ["mirrored", open(a["input"]).read().strip(), a["layer"], str(a["max_pair_distance_m"])]
+open(a["output"], "w").write(" ".join(words) + "\n")
+PY
+    ;;
   export-parsed-config) touch "$(KEY=--output after "$@")" ;;
   compress-usdz) echo compact > "$(KEY=--output after "$@")" ;;
   render)
@@ -230,6 +241,37 @@ def test_a_failed_check_and_preview_do_not_cost_the_scene(run, tmp_path: Path) -
     assert (out / "scene.usdz").read_text() == "compact\n"
     assert (out / "failed_stages.txt").read_text() == "check\npreview\n"
     assert not (out / "compression.json").exists()
+
+
+def test_mirror_score_validates_the_mirrored_checkpoint(run, tmp_path: Path) -> None:
+    assert run(MIRROR_SCORE="1", HOLDOUT="10").returncode == 0
+    work, out = tmp_path / "work" / "clip", tmp_path / "out" / "clip"
+    # the tool goes into the work folder, the only folder of ours the container sees, and runs on the trained model
+    assert _calls(tmp_path, "run-script") == [f"run-script {work}/mirror_vehicles.py"]
+    assert (work / "mirror_vehicles.py").read_text() == (SCRIPT.parent / "mirror_vehicles.py").read_text()
+    assert (work / "mirror.ckpt").read_text() == "mirrored trained dynamic_rigids 0.1\n"
+    # then the training's validation, on the held-out frames, of the mirrored model
+    train, mirror = _calls(tmp_path, "main")
+    assert f" mode=val resume={work}/mirror.ckpt " in f"{mirror} " and f" out_dir={work}/mirror " in f"{mirror} "
+    assert "exclude_every_n_frames=10" in mirror and "dataset.val_camera_frame_step=10" in mirror
+    assert (out / "validation_mirror.yaml").read_text() == "test/psnr: 21.0\n"
+    assert (out / "validation.yaml").read_text() == "test/psnr: 27.5\n"
+    assert list(json.loads((out / "timing.json").read_text()))[-1] == "mirror"
+
+
+def test_without_mirror_score_nothing_is_mirrored(run, tmp_path: Path) -> None:
+    assert run().returncode == 0
+    assert _calls(tmp_path, "run-script") == [] and len(_calls(tmp_path, "main")) == 1
+    assert not (tmp_path / "out" / "clip" / "validation_mirror.yaml").exists()
+
+
+def test_a_failed_mirror_score_costs_only_its_file(run, tmp_path: Path) -> None:
+    result = run(MIRROR_SCORE="1", FAIL_MIRROR="1")
+    out = tmp_path / "out" / "clip"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (out / "scene.usdz").read_text() == "compact\n"
+    assert (out / "failed_stages.txt").read_text() == "mirror\n"
+    assert not (out / "validation_mirror.yaml").exists()
 
 
 def test_only_the_jobs_own_leftover_copy_is_removed(run, tmp_path: Path) -> None:
