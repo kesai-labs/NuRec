@@ -414,59 +414,63 @@ class TestSubsamplePoints(unittest.TestCase):
         self.assertTrue(torch.allclose(gscs_out[1], gsc2))
         self.assertEqual(counts_out, observed_counts)
 
-    def test_deterministic_subsampling(self):
+    @staticmethod
+    def _scales(pc: PointCloud) -> torch.Tensor:
+        assert pc.camera_footprint_scale is not None
+        return pc.camera_footprint_scale.unsqueeze(-1)
+
+    def test_a_track_seen_in_many_sweeps_keeps_its_share(self):
+        """A vehicle seen in every sweep of a long clip arrives with a point or two per sweep. Each sweep's share
+        rounded down gave it no point at all (the truck ahead in the 120 s clip of job 15569: 1,202 poses, no Gaussian)."""
+        device = torch.device("cuda")
+        thin = [self._make_pc(2, base=10.0 * i, device=device) for i in range(2500)]  # 5,000 points, 2 per sweep
+        dense = [self._make_pc(500, base=100000.0 + 1000.0 * i, device=device) for i in range(10)]  # 5,000 points
+        clouds = thin + dense
+        gids = [
+            torch.full((pc.n_points, 1), 0 if k < len(thin) else 1, dtype=torch.int32, device=device)
+            for k, pc in enumerate(clouds)
+        ]
+
+        np.random.seed(0)
+        _, gids_out, _, _ = subsample_points(
+            num_points=4000,
+            point_clouds=clouds,
+            gaussian_cuboid_ids=gids,
+            gaussian_scales=[self._scales(pc) for pc in clouds],
+            observed_counts=[pc.n_points for pc in clouds],
+        )
+
+        kept = torch.cat(gids_out).view(-1)
+        self.assertEqual(kept.numel(), 4000)
+        self.assertAlmostEqual(int((kept == 0).sum()), 2000, delta=200)  # 40 % of each track's points
+
+    def test_subsampled_points_keep_their_ids_scales_and_counts(self):
         device = torch.device("cuda")
 
         pc1 = self._make_pc(10, base=0.0, device=device)
         pc2 = self._make_pc(6, base=100.0, device=device)
         gid1 = torch.full((pc1.n_points, 1), 11, dtype=torch.int32, device=device)
         gid2 = torch.full((pc2.n_points, 1), 22, dtype=torch.int32, device=device)
-        assert pc1.camera_footprint_scale is not None
-        assert pc2.camera_footprint_scale is not None
-        gsc1 = pc1.camera_footprint_scale.unsqueeze(-1)
-        gsc2 = pc2.camera_footprint_scale.unsqueeze(-1)
+        sources = {11: (pc1, self._scales(pc1)), 22: (pc2, self._scales(pc2))}
 
-        total_points = pc1.n_points + pc2.n_points  # 16
-        num_points_target = 8  # ratio = 0.5 -> expect 5 and 3
-        ratio = float(num_points_target) / total_points
-        n1 = int(pc1.n_points * ratio)
-        n2 = int(pc2.n_points * ratio)
-        self.assertEqual(n1, 5)
-        self.assertEqual(n2, 3)
-
-        # Prepare deterministic numpy RNG and compute expected indices
-        seed = 0
-        np.random.seed(seed)
-        expected_idx1 = np.random.choice(pc1.n_points, n1, replace=False)
-        expected_idx2 = np.random.choice(pc2.n_points, n2, replace=False)
-
-        # Reset seed so function uses the same random draws
-        np.random.seed(seed)
-        observed_counts = [pc1.n_points, pc2.n_points]
+        np.random.seed(0)
         pcs_out, gids_out, gscs_out, counts_out = subsample_points(
-            num_points=num_points_target,
+            num_points=8,
             point_clouds=[pc1, pc2],
             gaussian_cuboid_ids=[gid1, gid2],
-            gaussian_scales=[gsc1, gsc2],
-            observed_counts=observed_counts,
+            gaussian_scales=[sources[11][1], sources[22][1]],
+            observed_counts=[pc1.n_points, pc2.n_points],
         )
 
-        # Validate sizes
-        self.assertEqual(pcs_out[0].n_points, n1)
-        self.assertEqual(pcs_out[1].n_points, n2)
-        self.assertEqual(gids_out[0].shape, (n1, 1))
-        self.assertEqual(gids_out[1].shape, (n2, 1))
-        self.assertEqual(gscs_out[0].shape, (n1, 1))
-        self.assertEqual(gscs_out[1].shape, (n2, 1))
-        self.assertEqual(counts_out, observed_counts)
-
-        # Check that subsampled elements match expected indices
-        self.assertTrue(torch.allclose(pcs_out[0].xyz_end, pc1.xyz_end[torch.tensor(expected_idx1, device=device)]))
-        self.assertTrue(torch.allclose(pcs_out[1].xyz_end, pc2.xyz_end[torch.tensor(expected_idx2, device=device)]))
-        self.assertTrue(torch.equal(gids_out[0], gid1[torch.tensor(expected_idx1, device=device)]))
-        self.assertTrue(torch.equal(gids_out[1], gid2[torch.tensor(expected_idx2, device=device)]))
-        self.assertTrue(torch.allclose(gscs_out[0], gsc1[torch.tensor(expected_idx1, device=device)]))
-        self.assertTrue(torch.allclose(gscs_out[1], gsc2[torch.tensor(expected_idx2, device=device)]))
+        self.assertEqual(sum(pc.n_points for pc in pcs_out), 8)
+        for pc, gid, scale, count in zip(pcs_out, gids_out, gscs_out, counts_out):
+            source, source_scale = sources[int(gid[0])]
+            self.assertTrue(torch.all(gid == gid[0]))
+            self.assertEqual(count, source.n_points)  # the cloud's observed count goes with it
+            rows = (pc.xyz_end[:, None, :] == source.xyz_end[None, :, :]).all(-1).float().argmax(-1)
+            self.assertEqual(len(set(rows.tolist())), pc.n_points)  # distinct points
+            self.assertTrue(torch.equal(pc.xyz_end, source.xyz_end[rows]))
+            self.assertTrue(torch.equal(scale, source_scale[rows]))
 
 
 if __name__ == "__main__":

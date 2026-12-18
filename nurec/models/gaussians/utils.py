@@ -218,19 +218,24 @@ def subsample_points(
 
     total_points = sum([pc.n_points for pc in point_clouds])
     if total_points > num_points:
-        layer_sample_ratio = float(num_points) / total_points
+        # num_points of all the points, each equally likely: every cloud keeps its share on average. Rounding each
+        # cloud's share down instead dropped clouds of a point or two whole, and with them a vehicle seen in every
+        # sweep of a long clip, whose points are spread a point or two per sweep.
+        kept = np.sort(np.random.choice(total_points, num_points, replace=False))
+        first_points = np.cumsum([0] + [pc.n_points for pc in point_clouds])
+        bounds = np.searchsorted(kept, first_points)
         subsampled_point_clouds: List[PointCloud] = []
         subsampled_gaussian_cuboid_ids: List[torch.Tensor] = []
         subsampled_gaussian_scales: List[torch.Tensor] = []
         subsampled_observed_counts: List[int] = []
 
-        for pc, gid, scale, observed_count in zip(point_clouds, gaussian_cuboid_ids, gaussian_scales, observed_counts):
-            num_sampled_points = int(pc.n_points * layer_sample_ratio)
-            if num_sampled_points == 0:
+        for k, (pc, gid, scale, observed_count) in enumerate(
+            zip(point_clouds, gaussian_cuboid_ids, gaussian_scales, observed_counts)
+        ):
+            cloud_kept = kept[bounds[k] : bounds[k + 1]] - first_points[k]
+            if len(cloud_kept) == 0:
                 continue
-            random_idxs = torch.tensor(
-                np.random.choice(pc.n_points, num_sampled_points, replace=False), device=pc.xyz_start.device
-            )
+            random_idxs = torch.tensor(cloud_kept, device=pc.xyz_start.device)
             subsampled_point_clouds.append(pc[random_idxs])
             subsampled_gaussian_cuboid_ids.append(gid[random_idxs])
             subsampled_gaussian_scales.append(scale[random_idxs])
