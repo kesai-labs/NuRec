@@ -23,7 +23,9 @@ leaves out parked two-wheelers: NuRec treats every two-wheeler as moving), aux d
 (`--parallel-mode`), training with `configs/apps/kesai/car2sim_8cam_5lidar.yaml` (30k steps and at most 2M Gaussians per
 30 s of clip, so a 120 s clip gets 120k and 8M; `_60k` for November's budget; clips over 60 s need a run image built
 from e21902a or later: its road start no longer compares every road point with every ego pose at once, 214 GiB for
-120 s, and a vehicle seen in every sweep of a long clip keeps its starting points),
+120 s, and a vehicle seen in every sweep of a long clip keeps its starting points; the presets from df230c6 on name
+the vehicle symmetry loss, so a job submitted from such a checkout needs a run image built from 81ce2ef or later, or it
+stops when its training starts),
 compact scene, quick check, preview. The export needs no GPU, so it runs first, as an array of its own that asks for no
 GPU (`export_array.sbatch`, 8 CPUs and 16 GB per clip, on any node of the partition). Each clip waits in `EXPORT_ROOT`
 until its reconstruction task copies it to its node; it is removed there once the scene is finished (`KEEP_EXPORT=1`
@@ -175,14 +177,25 @@ each vehicle Gaussian toward the mirror image of its partner on the other side o
 the trained vehicles are mirrored about their planes (`kesai/mirror_vehicles.py`, in NuRec's environment) and the
 training's validation runs again on the mirrored model, as `validation_mirror.yaml`. Each vehicle then shows its other
 side where the cameras saw it, so the score drops less for a vehicle whose two sides match. The loss goes in when,
-from weight 0 to weight 0.01, the vehicles' PSNR (`test/cpsnr/car`, `bus`, `truck`) in `validation_mirror.yaml` rises by
-1 dB or more and in `validation.yaml` falls by 0.1 dB at most. Both need a run image built from the commit that added
-`kesai/mirror_vehicles.py` or later (`git log -1 --format=%h -- kesai/mirror_vehicles.py`):
+from weight 0 to weight 0.01, each vehicle class in the files (`test/cpsnr/car`, `bus`, `truck`) rises by 1 dB or more
+in `validation_mirror.yaml` and falls by 0.1 dB at most in `validation.yaml`. Both need a run image built from the commit that added
+`kesai/mirror_vehicles.py` or later (`git log -1 --format=%h -- kesai/mirror_vehicles.py`). A job reads the presets
+of the checkout it was submitted from when its training starts, so jobs on older images keep their checkout and these
+two runs get one of their own. Both are run A of 18 Dec (task 0 of the pilot list, the 120 s clip, held-out frames,
+oncoming tracks out of the score only), set in full so that nothing left in the shell changes them:
 
 ```bash
-export MIRROR_SCORE=1 OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_off
+git -C <ceph>/kesai-nurec/NuRec fetch && git -C <ceph>/kesai-nurec/NuRec worktree add ../NuRec_symmetry <commit>
+cd <ceph>/kesai-nurec/NuRec_symmetry
+export CLIPS=<ceph>/kesai-nurec/pilot.tsv SIF_DIR=<ceph>/kesai-nurec/sif_<commit> PY123D=<ceph>/kesai-nurec/py123d \
+  EXPORT_ROOT=<ceph>/kesai-nurec/exports_budget HOLDOUT=10 KEEP_EXPORT=1 MIRROR_SCORE=1 \
+  COLOR_CORRECTION=<ceph>/kesai-nurec/kesai_color_corrections.json
+unset KEEP_FULL CONFIG
+O="dataset.oncoming_tracks={min_heading_deg:135,min_lateral_offset_m:6,score_only:true}"
+A="dataset.n_val_image_resolution.subsample=1 $O"
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_off TRAIN_OVERRIDES="$A"
 sbatch --array=0 kesai/reconstruct_array.sbatch
-export OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_on TRAIN_OVERRIDES="$TRAIN_OVERRIDES loss.vehicle_symmetry.lambda_=0.01"
+export OUT_ROOT=<ceph>/kesai-nurec/pilot_symmetry_on TRAIN_OVERRIDES="$A loss.vehicle_symmetry.lambda_=0.01"
 sbatch --array=0 kesai/reconstruct_array.sbatch
 ```
 

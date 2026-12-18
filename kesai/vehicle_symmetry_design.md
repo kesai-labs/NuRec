@@ -73,7 +73,9 @@ with one weight, set in the local smoke run so the term is about a tenth of the 
   side facing the camera is made of the hidden side's Gaussians. It assumes the real vehicle is symmetric. Plates and
   indicators lower the score of both runs the same way.
 - **Rule, stated before the runs**: adopt it if mirror-swap vehicle PSNR rises by at least 1 dB and the held-out
-  vehicle PSNR falls by at most 0.1 dB. The training time is reported too.
+  vehicle PSNR falls by at most 0.1 dB. The training time is reported too. Vehicle PSNR is NuRec's per-class
+  `test/cpsnr/car`, `bus` and `truck`, and the rule holds for each class the clip's held-out frames show, on its own
+  (fixed 18 Dec before the runs: NuRec reports no pixel counts per class, so there is no honest pooled value).
 
 The mirror-swap score needs the run's checkpoint. The pipeline keeps only the exported scenes today, deleting the
 work folder with the checkpoints (`KEEP_WORK`): the two runs keep it.
