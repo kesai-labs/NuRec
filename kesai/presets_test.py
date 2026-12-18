@@ -63,3 +63,22 @@ def test_a_clip_gets_the_steps_and_gaussians_of_its_30_second_pieces(
     )
     assert (road.num_point_cloud_points, road.num_random_points) == (400_000 * scale, 100_000 * scale)
     assert layers.dynamic_rigids.fourier_freeze_until_step == 10000 * scale  # each vehicle's warm-up, as in 30 s
+
+
+@pytest.mark.parametrize("preset", ["car2sim_8cam_5lidar", "car2sim_8cam_5lidar_60k"])
+def test_vehicle_symmetry_is_off_until_its_benchmark_decides(preset: str) -> None:
+    # kesai/vehicle_symmetry_design.md: it goes in only if the vehicles' hidden side scores 1 dB better and their seen
+    # side at most 0.1 dB worse on the 120 s clip
+    cfg = _compose(preset)
+    symmetry = cfg.loss.vehicle_symmetry
+    assert symmetry.lambda_ == 0
+    assert symmetry.layer_name == "dynamic_rigids"
+    # pairs found again after each relocation, which reuses rows, and only once relocations have started
+    relocate = cfg.model.strategy.relocate
+    assert symmetry.pair_every == relocate.frequency
+    assert symmetry.start_step > relocate.start_iteration
+
+
+def test_vehicle_symmetry_can_be_switched_on_from_the_command_line() -> None:
+    cfg = _compose("car2sim_8cam_5lidar", "loss.vehicle_symmetry.lambda_=0.1")
+    assert cfg.loss.vehicle_symmetry.lambda_ == 0.1

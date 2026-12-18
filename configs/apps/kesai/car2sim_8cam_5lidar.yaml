@@ -35,6 +35,8 @@
 #   300,000 points, and before e21902a the truck ahead in it got none (jobs 15532, 15569, 15570).
 # - the artifact stays uncompressed: kesai/reconstruct_clip.sh compresses it as a stage of its own, so the
 #   loss of the compact scene can be measured against the full one.
+# - the vehicle symmetry loss (kesai/vehicle_symmetry_design.md) with weight 0: off until its benchmark on the 120 s
+#   clip decides; the benchmark run sets loss.vehicle_symmetry.lambda_. Pairs found again after each MCMC relocation.
 
 defaults:
   - /apps/prod/Hyperion-10/car2sim_6cam_unstructured_lidar_trajectory_init
@@ -108,6 +110,22 @@ model:
       end_iteration: ${add:${dataset.n_samples_per_epoch},5000}
     relocate:
       end_iteration: ${model.strategy.add.end_iteration}
+
+loss:
+  vehicle_symmetry:
+    fn: l1
+    reduce:
+      name: mean
+    lambda_: 0
+    start_step: 1000
+    layer_name: dynamic_rigids
+    max_pair_distance_m: 0.1
+    pair_every: 100
+    lambdas:
+      position: 1
+      shape: 1
+      opacity: 1
+      colour: 1
 
 checkpoint:
   artifact:
