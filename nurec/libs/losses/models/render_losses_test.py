@@ -1798,7 +1798,9 @@ class TestVehicleSymmetryLoss(unittest.TestCase):
         with patch.object(render_losses_mod, "mirror_pairs", side_effect=counting):
             for step in range(1, 202):
                 self._step(loss, node, step)
-        self.assertEqual(steps, [1, 101, 201])
+        # MCMC relocates at the end of the step whose next global_step is a multiple of 100 (it sees global_step + 1,
+        # NuRec's manual optimization counts the step before its batch-end hook): that next step pairs anew
+        self.assertEqual(steps, [1, 100, 200])
 
     def test_rows_added_by_growth_wait_for_the_next_pairing(self) -> None:
         node, loss = _VehicleNode(self._points(), self._albedo()), self._loss()

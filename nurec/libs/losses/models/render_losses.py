@@ -1017,10 +1017,10 @@ class OutOfBoundLoss(BaseRenderLoss):
 class VehicleSymmetryLoss(BaseRenderLoss):
     """Pulls each vehicle Gaussian toward the mirror image of its partner on the other side of the vehicle.
 
-    The partners (vehicle_symmetry.mirror_pairs) are found again every pair_every steps, on the step after MCMC's
-    relocation, and whenever the layer has fewer rows than at the pairing. Between pairings a pair whose Gaussians
-    have moved farther apart than max_pair_distance_m (a row that a relocation reused) is skipped, and rows that MCMC
-    added wait for the next pairing. Terms, each weighted by lambdas: position, shape (covariance), opacity and base
+    The partners (vehicle_symmetry.mirror_pairs) are found again every pair_every steps, on the first step after MCMC's
+    relocation and growth (they run at the end of the step before, which sees the next global_step), and whenever the
+    layer has fewer rows than at the pairing. Between pairings a pair whose Gaussians have moved farther apart than
+    max_pair_distance_m (rows that MCMC moved) is skipped, and rows that MCMC added wait for the next pairing. Terms, each weighted by lambdas: position, shape (covariance), opacity and base
     colour (albedo); the view-dependent colour changes with the viewing direction and is left out.
     """
 
@@ -1047,7 +1047,7 @@ class VehicleSymmetryLoss(BaseRenderLoss):
         node = cast(RigidGaussianModel, cast(GaussiansComposite, model).gaussians_nodes[self.layer_name])
         positions = node.get_positions()
         track_ids = node.gaussian_cuboid_ids.view(-1).long()
-        if self.pairs is None or len(positions) < self.paired_rows or self.global_step % self.pair_every == 1:
+        if self.pairs is None or len(positions) < self.paired_rows or self.global_step % self.pair_every == 0:
             self.pairs = mirror_pairs(
                 positions.detach(), track_ids, node.cuboid_tracks.n_tracks, self.max_pair_distance_m
             )
